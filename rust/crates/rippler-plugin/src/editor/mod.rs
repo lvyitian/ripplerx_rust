@@ -434,7 +434,7 @@ impl EditorState {
     }
 
     /// The state the on-screen keyboard and the plugin share.
-    pub fn keyboard(&self) -> &Arc<KeyboardState> {
+    pub(crate) fn keyboard(&self) -> &Arc<KeyboardState> {
         &self.keyboard
     }
 

@@ -24,7 +24,7 @@ const EMPTY: KeyboardEvent = KeyboardEvent::NoteOff { note: 0 };
 
 /// A note the on-screen keyboard played.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum KeyboardEvent {
+pub(crate) enum KeyboardEvent {
     /// A key was pressed.
     NoteOn {
         /// The note that was pressed.
@@ -47,7 +47,7 @@ pub enum KeyboardEvent {
 ///
 /// The editor is the only writer and the plugin's audio thread is the only
 /// reader, so the queue between them needs no lock.
-pub struct KeyboardState {
+pub(crate) struct KeyboardState {
     /// The events, in a ring.
     events: UnsafeCell<[KeyboardEvent; CAPACITY]>,
     /// The number of events that have been written.
@@ -82,7 +82,7 @@ impl KeyboardState {
     /// Adds an event to the queue.
     ///
     /// This is called by the editor, on the GUI thread.
-    pub fn push(&self, event: KeyboardEvent) {
+    pub(crate) fn push(&self, event: KeyboardEvent) {
         let written = self.written.load(Ordering::Relaxed);
         let read = self.read.load(Ordering::Acquire);
         debug_assert!(written >= read, "the queue's counters went backwards");

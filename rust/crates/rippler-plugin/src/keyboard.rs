@@ -43,15 +43,6 @@ pub(crate) enum KeyboardEvent {
     },
 }
 
-impl KeyboardEvent {
-    /// The note the event is about.
-    pub(crate) fn note(&self) -> u8 {
-        match self {
-            KeyboardEvent::NoteOn { note, .. } | KeyboardEvent::NoteOff { note } => *note,
-        }
-    }
-}
-
 /// The state the on-screen keyboard and the plugin share.
 ///
 /// The editor is the only writer and the plugin's audio thread is the only

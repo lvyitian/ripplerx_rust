@@ -127,10 +127,13 @@ impl KeyboardState {
             // A note on without a velocity is a note off, the way JUCE
             // reads it: the note is released rather than pressed.
             let (kind, note, velocity) = match event {
-                KeyboardEvent::NoteOn { note, velocity } if velocity > 0.0 => {
-                    (MidiMsgType::NoteOn, note, velocity)
+                KeyboardEvent::NoteOn { note, velocity } => {
+                    if velocity <= 0.0 {
+                        (MidiMsgType::NoteOff, note, 0.0)
+                    } else {
+                        (MidiMsgType::NoteOn, note, velocity)
+                    }
                 }
-                KeyboardEvent::NoteOn { note, .. } => (MidiMsgType::NoteOff, note, 0.0),
                 KeyboardEvent::NoteOff { note } => (MidiMsgType::NoteOff, note, 0.0),
             };
 

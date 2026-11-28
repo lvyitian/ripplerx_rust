@@ -589,21 +589,11 @@ Update the test helper `state()` in the `tests` module of `editor/mod.rs`:
 
 - [ ] **Step 4: Drain the keyboard's notes into the queue**
 
-In `rust/crates/rippler-plugin/src/process.rs`, in `RipplerX::process_block`, add this after the `apply_parameters` call and before the `let Self { ... } = self;` destructuring:
+In `rust/crates/rippler-plugin/src/process.rs`, in `RipplerX::process_block`:
 
-```rust
-        // The notes the on-screen keyboard played are added to the queue,
-        // the way the JUCE build merges the keyboard's messages into the
-        // host's.
-        self.keyboard.drain_into(&mut self.midi.queue);
+Add `keyboard` to the `let Self { ... } = self;` destructuring, and put the drain **after** the `let Some(luts) = luts.as_ref() else { return; };` early return and **after** the `midi.queue.retain(...)` call.
 
-        // A note that was dropped would leave its voice sounding, so the
-        // voices are cleared. It cannot happen in practice: the queue holds
-        // far more notes than a user can play between two blocks.
-        if self.keyboard.take_dropped() > 0 {
-            self.clear_voices();
-        }
-```
+The reason for the placement: the queue is only reserved when the plugin is activated, so a drain that runs before the early return would grow the queue on the audio thread of a plugin that was never activated. And the JUCE build erases the messages it has handled *before* it injects the keyboard's, so the retain comes first.
 
 The result reads:
 
@@ -613,11 +603,6 @@ The result reads:
         // note that starts in this block already uses the new parameters.
         self.apply_parameters(&block);
 
-        // The notes the on-screen keyboard played are added to the queue,
-        // the way the JUCE build merges the keyboard's messages into the
-        // host's.
-        self.keyboard.drain_into(&mut self.midi.queue);
-
         // A note that was dropped would leave its voice sounding, so the
         // voices are cleared. It cannot happen in practice: the queue holds
         // far more notes than a user can play between two blocks.
@@ -626,6 +611,107 @@ The result reads:
         }
 
         let Self {
+            voices,
+            sampler,
+            models,
+            luts,
+            comb,
+            limiter,
+            rngs,
+            params,
+            midi,
+            srate,
+            polyphony,
+            noise_mix_range,
+            noise_res_range,
+            tuning,
+            meter,
+            repaint_notifier,
+            keyboard,
+            ..
+        } = self;
+
+        // The lookup tables are built when the plugin is activated. A plugin
+        // that was never activated has none, and there is nothing it can do
+        // with the block, so it leaves the buffer alone.
+        let Some(luts) = luts.as_ref() else {
+            return;
+        };
+
+        let srate = *srate;
+        let polyphony = polyphony
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .min(voices.len())
+            .min(rngs.len());
+
+        // The messages that were handled in an earlier block are dropped.
+        midi.queue.retain(|msg| msg.offset >= 0);
+
+        // The notes the on-screen keyboard played are added to the queue,
+        // the way the JUCE build merges the keyboard's messages into the
+        // host's.
+        //
+        // This is done after the queue was pruned, so that the keyboard's
+        // notes are not held back by the messages of the earlier block.
+        keyboard.drain_into(&mut midi.queue);
+```
+
+In `rust/crates/rippler-plugin/src/lib.rs`, declare that the plugin sends nothing to the host, next to `MIDI_INPUT`. Without the declaration the test above would only be checking the framework's default:
+
+```rust
+    /// The plugin sends nothing to the host.
+    ///
+    /// The on-screen keyboard's notes stay inside the plugin, so there is
+    /// nothing to send. The JUCE build does not send anything either.
+    const MIDI_OUTPUT: MidiConfig = MidiConfig::None;
+```
+
+Add these two tests to the `tests` module of `rust/crates/rippler-plugin/src/process.rs`:
+
+```rust
+    #[test]
+    fn a_plugin_that_was_never_activated_does_not_allocate() {
+        // The plugin was never activated, so it has no voices and no lookup
+        // tables, and the block is left alone.
+        let mut plugin = RipplerX::default();
+        plugin
+            .keyboard
+            .push(crate::keyboard::KeyboardEvent::NoteOn {
+                note: 60,
+                velocity: 1.0,
+            });
+
+        let (left, right) = run(&mut plugin, 1024, &[]);
+
+        assert_eq!(peak(&left), 0.0);
+        assert_eq!(peak(&right), 0.0);
+
+        // The queue is only reserved when the plugin is activated, so the
+        // audio thread must not have grown it.
+        assert_eq!(plugin.midi.queue.capacity(), 0);
+    }
+
+    #[test]
+    fn a_keyboard_note_is_handled_like_a_host_note() {
+        // A note from the on-screen keyboard.
+        let mut plugin = new_plugin();
+        plugin
+            .keyboard
+            .push(crate::keyboard::KeyboardEvent::NoteOn {
+                note: 60,
+                velocity: 1.0,
+            });
+        run(&mut plugin, 64, &[]);
+
+        // The same note from the host.
+        let mut host = new_plugin();
+        run(&mut host, 64, &[note_on(60, 0.8, 0)]);
+
+        // The two are handled the same way.
+        assert_eq!(plugin.midi.press_count, host.midi.press_count);
+        assert_eq!(plugin.voices[0].note, host.voices[0].note);
+        assert_eq!(plugin.voices[0].is_pressed, host.voices[0].is_pressed);
+    }
 ```
 
 Add a test to the `tests` module of `rust/crates/rippler-plugin/src/process.rs`:
@@ -642,13 +728,20 @@ Add a test to the `tests` module of `rust/crates/rippler-plugin/src/process.rs`:
         let (left, _) = run(&mut plugin, 1024, &[]);
         assert!(peak(&left) > 0.0, "the note did not make a sound");
 
-        // The queue overflows, so a note is dropped. The voice of the note
-        // that was dropped would keep sounding, so the voices are cleared.
-        for note in 0..crate::keyboard::CAPACITY as u8 {
+        // The queue fills up, so the note-off is dropped. The voice of the
+        // note would keep sounding, so the voices are cleared.
+        //
+        // The notes that fill the queue are releases of notes that were
+        // never pressed, so that they make no sound of their own.
+        for note in 61..61 + crate::keyboard::CAPACITY as u8 {
             plugin
                 .keyboard
-                .push(crate::keyboard::KeyboardEvent::NoteOn { note, velocity: 1.0 });
+                .push(crate::keyboard::KeyboardEvent::NoteOff { note });
         }
+        plugin
+            .keyboard
+            .push(crate::keyboard::KeyboardEvent::NoteOff { note: 60 });
+
         run(&mut plugin, 1024, &[]);
         settle(&mut plugin);
         let (left, _) = run(&mut plugin, 1024, &[]);

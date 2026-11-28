@@ -22,13 +22,14 @@
 //!   resonators — are the PNG files of the `resources` folder, embedded in
 //!   the plugin with `include_bytes!` and decoded with the `image` crate when
 //!   the editor opens. The font of the JUCE build is embedded the same way.
-//! - **The keyboard** of the JUCE editor is not there. nice-plug's wrappers
-//!   do support MIDI output — the plugin would declare
-//!   `MIDI_OUTPUT = MidiConfig::Basic` and the editor would hand the notes
-//!   to the plugin, which would send them to the host from its process
-//!   function — but that is a feature of the plugin rather than a port of
-//!   a widget, and it changes the plugin's bus layout, so it is a decision
-//!   of its own. The host's own keyboard is used until then.
+//! - **The keyboard** of the JUCE editor is here, and it works the way the
+//!   JUCE one does: the keyboard's notes stay inside the plugin. The JUCE
+//!   build keeps a `juce::MidiKeyboardState` in the processor and shares it
+//!   with the editor's `juce::MidiKeyboardComponent`, and the processor
+//!   drains it into its own MIDI queue every block. Here the editor pushes
+//!   the notes into a lock-free queue that the plugin's audio thread
+//!   drains, so the keyboard's notes are handled exactly like the host's
+//!   and the host never sees them. The plugin's bus layout is unchanged.
 //! - **The file dialogs** are the ones of `rfd`, which are the native
 //!   dialogs of the system. The patch is written as a `.ripx` file, which is
 //!   the JSON document of `rippler_params::patch`, and the old XML patches
@@ -54,7 +55,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use egui::{Context, Ui};
+use egui::{Context, Pos2, Rect, Ui};
 use nice_plug::context::gui::{GuiContext, ParamSetter};
 use nice_plug::editor::dpi::LogicalSize;
 use nice_plug_core::params::Params as ParamsTrait;
@@ -493,6 +494,8 @@ struct OpenState {
     parameters: Parameters,
     /// The images of the editor.
     images: panels::Images,
+    /// The on-screen keyboard.
+    keyboard: keyboard::Keyboard,
 }
 
 /// The editor application.
@@ -511,31 +514,13 @@ impl RipplerEditor {
     pub fn new(state: EditorState) -> Self {
         Self { state, open: None }
     }
-}
 
-impl NiceEguiApp for RipplerEditor {
-    fn build(
-        &mut self,
-        egui_ctx: Context,
-        nice_gui_ctx: GuiContext,
-        _frame: &mut Frame,
-    ) -> Result<(), HandlerError> {
-        // The font of the JUCE build is the one of the plugin, and the
-        // images are decoded once, when the editor opens.
-        set_font(&egui_ctx);
-        let images = panels::Images::load(&egui_ctx);
-        let parameters = Parameters::new(self.state.params());
-
-        self.open = Some(OpenState {
-            _context: egui_ctx,
-            gui: nice_gui_ctx,
-            parameters,
-            images,
-        });
-        Ok(())
-    }
-
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
+    /// Draws the editor and returns the rectangle the panels took.
+    ///
+    /// The keyboard is drawn in a band at the bottom of the editor, and the
+    /// panels are given the area above it, the way the JUCE editor is laid
+    /// out.
+    pub(crate) fn draw(&mut self, ui: &mut Ui) -> Rect {
         let theme = self.state.theme();
         ui.painter()
             .rect_filled(ui.max_rect(), 0.0, theme.background);
@@ -546,7 +531,7 @@ impl NiceEguiApp for RipplerEditor {
         }
 
         let Some(open) = self.open.as_mut() else {
-            return;
+            return Rect::ZERO;
         };
 
         let setter = open.gui.param_setter();
@@ -578,22 +563,69 @@ impl NiceEguiApp for RipplerEditor {
             bindings: self.state.bindings(),
         };
 
-        panels::top_bar(ui, &panels);
+        // The keyboard is at the bottom of the editor, and the panels are
+        // above it.
+        let editor = ui.max_rect();
+        let band = keyboard::band(editor);
+        let above = Rect::from_min_max(editor.min, Pos2::new(editor.right(), band.top()));
 
-        // Every section is a column of its own, the way the sections of the
-        // JUCE editor are.
-        ui.horizontal_top(|ui| {
-            // The sections are next to each other, the way they are in the
-            // JUCE editor.
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.vertical(|ui| panels::noise_section(ui, &panels));
-            ui.vertical(|ui| panels::mallet_section(ui, &panels));
-            ui.vertical(|ui| {
-                panels::resonator_section(ui, &panels, &panels::resonator_a());
-                panels::resonator_section(ui, &panels, &panels::resonator_b());
-            });
-            ui.vertical(|ui| panels::coupling_section(ui, &panels));
+        let mut used = Rect::ZERO;
+        ui.allocate_ui_with_layout(
+            above.size(),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                panels::top_bar(ui, &panels);
+
+                // Every section is a column of its own, the way the sections of the
+                // JUCE editor are.
+                ui.horizontal_top(|ui| {
+                    // The sections are next to each other, the way they are in the
+                    // JUCE editor.
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.vertical(|ui| panels::noise_section(ui, &panels));
+                    ui.vertical(|ui| panels::mallet_section(ui, &panels));
+                    ui.vertical(|ui| {
+                        panels::resonator_section(ui, &panels, &panels::resonator_a());
+                        panels::resonator_section(ui, &panels, &panels::resonator_b());
+                    });
+                    ui.vertical(|ui| panels::coupling_section(ui, &panels));
+                });
+
+                used = ui.min_rect();
+            },
+        );
+
+        open.keyboard.draw(ui, band, &theme);
+
+        used
+    }
+}
+
+impl NiceEguiApp for RipplerEditor {
+    fn build(
+        &mut self,
+        egui_ctx: Context,
+        nice_gui_ctx: GuiContext,
+        _frame: &mut Frame,
+    ) -> Result<(), HandlerError> {
+        // The font of the JUCE build is the one of the plugin, and the
+        // images are decoded once, when the editor opens.
+        set_font(&egui_ctx);
+        let images = panels::Images::load(&egui_ctx);
+        let parameters = Parameters::new(self.state.params());
+
+        self.open = Some(OpenState {
+            _context: egui_ctx,
+            gui: nice_gui_ctx,
+            parameters,
+            images,
+            keyboard: keyboard::Keyboard::new(self.state.keyboard().clone()),
         });
+        Ok(())
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
+        let _ = self.draw(ui);
     }
 
     fn editor_closed(&mut self) {
@@ -606,6 +638,8 @@ mod tests {
     use super::*;
     use crate::background::Background;
     use crate::editor::settings::DEFAULT_POLYPHONY;
+    use egui::vec2;
+    use nice_plug_core::params::internals::ParamPtr;
     use std::sync::atomic::Ordering;
 
     /// Builds the state of an editor.
@@ -639,5 +673,78 @@ mod tests {
         assert!(!state.velocity_mode().load(Ordering::Relaxed));
         state.velocity_mode().store(true, Ordering::Relaxed);
         assert!(state.velocity_mode().load(Ordering::Relaxed));
+    }
+
+    /// A GUI context that does nothing.
+    ///
+    /// The editor needs a context to write the parameters to the host, and
+    /// the real one cannot be built outside the plugin's wrapper.
+    struct FakeContext;
+
+    impl nice_plug::prelude::GuiContextInner for FakeContext {
+        fn plugin_api(&self) -> nice_plug::prelude::PluginApi {
+            nice_plug::prelude::PluginApi::Vst3
+        }
+        unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {}
+        unsafe fn raw_set_parameter_normalized(&self, _param: ParamPtr, _normalized: f32) {}
+        unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
+        fn get_state(&self) -> nice_plug::plugin::PluginState {
+            nice_plug::plugin::PluginState {
+                version: String::new(),
+                params: std::collections::BTreeMap::new(),
+                fields: std::collections::BTreeMap::new(),
+            }
+        }
+        fn set_state(&self, _state: nice_plug::plugin::PluginState) {}
+        fn request_restart(&self) {}
+    }
+
+    /// An editor with its state set up, and the context it draws itself in.
+    fn open_editor() -> (RipplerEditor, Context) {
+        let context = Context::default();
+        context.set_fonts(egui::FontDefinitions::empty());
+
+        let state = state();
+        let mut editor = RipplerEditor::new(state);
+
+        let parameters = Parameters::new(editor.state.params());
+        let images = panels::Images::load(&context);
+
+        editor.open = Some(OpenState {
+            _context: context.clone(),
+            gui: nice_plug::context::gui::GuiContext::new(Arc::new(FakeContext)),
+            parameters,
+            images,
+            keyboard: keyboard::Keyboard::new(Arc::new(KeyboardState::new())),
+        });
+
+        (editor, context)
+    }
+
+    #[test]
+    fn the_panels_fit_above_the_keyboard() {
+        let (mut editor, context) = open_editor();
+
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(650.0, 485.0));
+        let mut used = Rect::ZERO;
+
+        let output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                used = editor.draw(ui);
+            },
+        );
+        output.drop_without_applying_deltas();
+
+        let band = keyboard::band(rect);
+        assert!(
+            used.bottom() <= band.top(),
+            "the panels reach {:?}, but the keyboard starts at {:?}",
+            used.bottom(),
+            band.top()
+        );
     }
 }

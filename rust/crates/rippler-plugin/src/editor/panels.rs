@@ -729,7 +729,13 @@ pub(crate) fn resonator_section(ui: &mut Ui, panels: &Panels, ids: &ResonatorIds
             (false, true) => &panels.images.off_dark,
             (false, false) => &panels.images.off,
         };
-        let response = ui.add(Image::new(texture).sense(Sense::click()));
+        // The button is as big as the JUCE build's button, so that the
+        // section does not grow taller than the JUCE editor's section.
+        let response = ui.add(
+            Image::new(texture)
+                .max_size(vec2(16.0, 17.0))
+                .sense(Sense::click()),
+        );
         if response.clicked() {
             panels.params.begin(ids.on);
             panels.params.set_plain(ids.on, if on { 0.0 } else { 1.0 });

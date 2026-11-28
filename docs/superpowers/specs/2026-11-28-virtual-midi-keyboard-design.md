@@ -38,8 +38,8 @@ never sees the keyboard's notes.
 | Placement | A 60-point band across the bottom of the editor | The JUCE editor's layout. The editor is 650 × 485 and the keyboard occupies the bottom band, inset 10 points on the left and the right. |
 | Visibility | Always visible | The JUCE build always shows it. A toggle would be a new setting and a deviation from the reference layout. |
 | Note range | 24 – 100 (C0 – E6) | `keyboardComponent.setAvailableRange (24, 100)`. |
-| Velocity | Always full (1.0, the crate's normalised velocity) | `juce::MidiKeyboardState::noteOn (note, 1.0f)`. The JUCE editor's velocity mode applies to knob drags, not to the keyboard. The JUCE build's velocity runs from 0 to 127, but this crate normalises it to 0 to 1, the way the host's notes are. |
-| Key labels | None | The JUCE build sets no key label map, so JUCE draws none. |
+| Velocity | Always full (1.0, the crate's normalised velocity) | The JUCE editor's keyboard leaves `useMousePositionForVelocity` at its default of true, so it derives the velocity from the mouse's height: clicking near the top of a key is very quiet, and clicking the very top of it is silent, because a note on with a velocity of zero is a note off. This port always plays at full velocity, because clicking the top of a key should still make a sound. The JUCE build's velocity runs from 0 to 127, but this crate normalises it to 0 to 1, the way the host's notes are. |
+| Key labels | The C keys are labelled "C0" to "C6" | The JUCE build writes the note's name on every C key, so that the octaves can be seen, and the port does too. The middle C is the third octave, the way the JUCE build has it. |
 | Computer-key mappings | None | The JUCE build calls `clearKeyMappings()` in release builds. |
 | Key colours | JUCE's fixed white and black, in both themes | The JUCE build does not override the key colours, so the keyboard looks the same in the light and in the dark theme. Only the pressed and hovered overlays use the theme's active colour. |
 | Scaling | The keyboard is drawn in the band and scales with the editor | The JUCE build positions the keyboard once in the constructor and never resizes it, so it does not follow the editor's scale factor. That is a JUCE shortcoming, not a behaviour worth reproducing. |
@@ -54,9 +54,9 @@ editor through an `Arc`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum KeyboardEvent {
     /// A key was pressed.
-    NoteOn { note: u8, velocity: f32 },
+    NoteOn { note: u8, velocity: f32, at: u32 },
     /// A key was released.
-    NoteOff { note: u8 },
+    NoteOff { note: u8, at: u32 },
 }
 
 /// The state the editor and the plugin share.
@@ -69,9 +69,15 @@ pub(crate) struct KeyboardState { /* ... */ }
 - **Capacity 64.** A user cannot play more than a handful of notes between two
   blocks. If the ring is full the event is dropped, and the number of dropped
   events is counted. The plugin asks for the count at the start of every
-  block and **clears its voices** when events were dropped, because a dropped
-  note-off would leave its voice sounding. This is the same remedy the JUCE
-  build uses for "all notes off".
+  block and **clears its voices** when events were dropped: a dropped note-off
+  would leave its voice sounding, so the plugin clears its voices the way a
+  MIDI "all notes off" does. It cannot happen in practice.
+- **The events go stale after half a second.** Each event carries the time it
+  was played at, counted from the moment the state was made. The reader
+  throws away the events that are more than half a second old, the way the
+  JUCE build's `juce::MidiKeyboardState` does, so that the notes played
+  while the host was not processing — the transport was stopped, say — are
+  not all played at once when the host starts again.
 - **The producer is the editor thread, the consumer is the audio thread.** The
   ring is a plain array behind an `UnsafeCell`, with a `written` and a `read`
   counter, both `AtomicUsize`. The producer publishes with a `Release` store and
@@ -149,8 +155,8 @@ gives the drag behaviour for free.
 
 ### The state the widget keeps
 
-The widget holds the notes it is holding down and the note the pointer was on
-when it went down. The notes are released when the widget is dropped, which
+The widget holds the note it is holding down and the note the pointer was on
+when it went down. The note is released when the widget is dropped, which
 happens when the editor window is closed.
 
 ## 3. The editor — `crates/rippler-plugin/src/editor/mod.rs`
@@ -193,7 +199,7 @@ the model and the geometry, not against a rendered image.
 ### The geometry
 
 - The leftmost key is note 24 and the rightmost is note 100.
-- The white keys are 45 and the black keys are 32.
+- There are 45 white keys.
 - The key at a given *x* is the right note — the pure `note_at_x` function is
   tested directly, at the left edge, the right edge, in the middle and on either
   side of a black key's boundary.

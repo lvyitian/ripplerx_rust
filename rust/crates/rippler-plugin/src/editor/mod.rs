@@ -702,7 +702,7 @@ mod tests {
     /// An editor with its state set up, and the context it draws itself in.
     fn open_editor() -> (RipplerEditor, Context) {
         let context = Context::default();
-        context.set_fonts(egui::FontDefinitions::empty());
+        set_font(&context);
 
         let state = state();
         let mut editor = RipplerEditor::new(state);

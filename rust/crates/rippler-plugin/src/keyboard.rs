@@ -7,6 +7,7 @@
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::process::{MIDI_QUEUE_CAPACITY, MidiMsg, MidiMsgType};
 
@@ -16,11 +17,18 @@ use crate::process::{MIDI_QUEUE_CAPACITY, MidiMsg, MidiMsgType};
 /// this is generous.
 pub(crate) const CAPACITY: usize = 64;
 
+/// How long an event stays in the queue.
+///
+/// The JUCE build forgets the keyboard's events after half a second, so
+/// that a note that was played while the host was not processing is not
+/// played when it starts again.
+const EVENT_LIFETIME: Duration = Duration::from_millis(500);
+
 /// The event the ring is filled with before it is used.
 ///
 /// The counters say how much of the ring holds an event, so this value is
 /// never read: it is only there to fill the ring.
-const EMPTY: KeyboardEvent = KeyboardEvent::NoteOff { note: 0 };
+const EMPTY: KeyboardEvent = KeyboardEvent::NoteOff { note: 0, at: 0 };
 
 /// A note the on-screen keyboard played.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,12 +43,31 @@ pub(crate) enum KeyboardEvent {
         /// build's velocity runs from zero to 127, but the notes this
         /// crate handles run from zero to one.
         velocity: f32,
+        /// When the key was pressed, in milliseconds since the state was
+        /// made.
+        at: u32,
     },
     /// A key was released.
     NoteOff {
         /// The note that was released.
         note: u8,
+        /// When the key was released, in milliseconds since the state was
+        /// made.
+        at: u32,
     },
+}
+
+impl KeyboardEvent {
+    /// When the event happened, in milliseconds since the state was made.
+    ///
+    /// The two variants carry the time in the same way, so the reader does
+    /// not have to know which one it is holding.
+    fn at(&self) -> u32 {
+        match self {
+            KeyboardEvent::NoteOn { at, .. } => *at,
+            KeyboardEvent::NoteOff { at, .. } => *at,
+        }
+    }
 }
 
 /// The state the on-screen keyboard and the plugin share.
@@ -48,6 +75,10 @@ pub(crate) enum KeyboardEvent {
 /// The editor is the only writer and the plugin's audio thread is the only
 /// reader, so the queue between them needs no lock.
 pub(crate) struct KeyboardState {
+    /// The moment the state was made.
+    ///
+    /// The events' times are counted from it.
+    epoch: Instant,
     /// The events, in a ring.
     events: UnsafeCell<[KeyboardEvent; CAPACITY]>,
     /// The number of events that have been written.
@@ -65,18 +96,42 @@ pub(crate) struct KeyboardState {
 //
 // There must be exactly one writer: the editor of the one plugin instance
 // the state belongs to. A second editor window would write the same slots
-// from a second thread, which is a data race.
+// from a second thread, which is a data race. The plugin hands its editor
+// out only once, so there can only ever be one.
 unsafe impl Sync for KeyboardState {}
 
 impl KeyboardState {
     /// An empty state.
     pub(crate) fn new() -> Self {
         Self {
+            epoch: Instant::now(),
             events: UnsafeCell::new([EMPTY; CAPACITY]),
             written: AtomicUsize::new(0),
             read: AtomicUsize::new(0),
             dropped: AtomicUsize::new(0),
         }
+    }
+
+    /// The milliseconds since the state was made.
+    fn elapsed(&self) -> u32 {
+        self.epoch.elapsed().as_millis().min(u32::MAX as u128) as u32
+    }
+
+    /// Adds a note that was pressed now.
+    pub(crate) fn press(&self, note: u8, velocity: f32) {
+        self.push(KeyboardEvent::NoteOn {
+            note,
+            velocity,
+            at: self.elapsed(),
+        });
+    }
+
+    /// Adds a note that was released now.
+    pub(crate) fn release(&self, note: u8) {
+        self.push(KeyboardEvent::NoteOff {
+            note,
+            at: self.elapsed(),
+        });
     }
 
     /// Adds an event to the queue.
@@ -111,6 +166,7 @@ impl KeyboardState {
     pub(crate) fn drain_into(&self, queue: &mut Vec<MidiMsg>) {
         let mut read = self.read.load(Ordering::Relaxed);
         let written = self.written.load(Ordering::Acquire);
+        let now = self.elapsed();
 
         while read != written {
             if queue.len() >= MIDI_QUEUE_CAPACITY {
@@ -124,17 +180,26 @@ impl KeyboardState {
             // the event the editor wrote.
             let event = unsafe { (*self.events.get())[index] };
 
+            let age = now.saturating_sub(event.at());
+            if age > EVENT_LIFETIME.as_millis() as u32 {
+                // The event has gone stale, so it is thrown away. The JUCE
+                // build forgets the keyboard's events after half a second.
+                read += 1;
+                self.read.store(read, Ordering::Release);
+                continue;
+            }
+
             // A note on without a velocity is a note off, the way JUCE
             // reads it: the note is released rather than pressed.
             let (kind, note, velocity) = match event {
-                KeyboardEvent::NoteOn { note, velocity } => {
+                KeyboardEvent::NoteOn { note, velocity, .. } => {
                     if velocity <= 0.0 {
                         (MidiMsgType::NoteOff, note, 0.0)
                     } else {
                         (MidiMsgType::NoteOn, note, velocity)
                     }
                 }
-                KeyboardEvent::NoteOff { note } => (MidiMsgType::NoteOff, note, 0.0),
+                KeyboardEvent::NoteOff { note, .. } => (MidiMsgType::NoteOff, note, 0.0),
             };
 
             queue.push(MidiMsg {
@@ -176,21 +241,55 @@ mod tests {
         queue
     }
 
+    /// A note that was pressed now.
+    fn note_on(note: u8) -> KeyboardEvent {
+        KeyboardEvent::NoteOn {
+            note,
+            velocity: 1.0,
+            at: 0,
+        }
+    }
+
+    /// A note that was released now.
+    fn note_off(note: u8) -> KeyboardEvent {
+        KeyboardEvent::NoteOff { note, at: 0 }
+    }
+
+    /// A state that was made a second ago.
+    fn old_state() -> KeyboardState {
+        KeyboardState {
+            epoch: Instant::now() - Duration::from_secs(1),
+            ..KeyboardState::new()
+        }
+    }
+
+    #[test]
+    fn a_stale_event_is_thrown_away() {
+        let state = old_state();
+
+        // The event was played a second ago, so it is not played now. Its
+        // time is counted from the moment the state was made, which was a
+        // second ago.
+        state.push(KeyboardEvent::NoteOn {
+            note: 60,
+            velocity: 1.0,
+            at: 0,
+        });
+
+        let mut queue = Vec::new();
+        state.drain_into(&mut queue);
+        assert!(queue.is_empty(), "a stale event was played");
+    }
+
     #[test]
     fn the_events_come_out_in_the_order_they_went_in() {
         let state = KeyboardState::new();
         // The notes are interleaved, so that a queue that grouped them by
         // note would not pass.
-        state.push(KeyboardEvent::NoteOn {
-            note: 60,
-            velocity: 1.0,
-        });
-        state.push(KeyboardEvent::NoteOn {
-            note: 64,
-            velocity: 1.0,
-        });
-        state.push(KeyboardEvent::NoteOff { note: 60 });
-        state.push(KeyboardEvent::NoteOff { note: 64 });
+        state.push(note_on(60));
+        state.push(note_on(64));
+        state.push(note_off(60));
+        state.push(note_off(64));
 
         let notes = played(&state);
 
@@ -209,10 +308,7 @@ mod tests {
     #[test]
     fn the_notes_are_only_played_once() {
         let state = KeyboardState::new();
-        state.push(KeyboardEvent::NoteOn {
-            note: 60,
-            velocity: 1.0,
-        });
+        state.push(note_on(60));
 
         assert_eq!(played(&state).len(), 1);
         assert_eq!(played(&state).len(), 0);
@@ -222,15 +318,9 @@ mod tests {
     fn a_full_queue_drops_the_event() {
         let state = KeyboardState::new();
         for note in 0..CAPACITY as u8 {
-            state.push(KeyboardEvent::NoteOn {
-                note,
-                velocity: 1.0,
-            });
+            state.push(note_on(note));
         }
-        state.push(KeyboardEvent::NoteOn {
-            note: 127,
-            velocity: 1.0,
-        });
+        state.push(note_on(127));
 
         assert_eq!(state.take_dropped(), 1);
         assert_eq!(played(&state).len(), CAPACITY);
@@ -243,11 +333,8 @@ mod tests {
     fn a_note_and_its_release_are_not_reordered() {
         let state = KeyboardState::new();
         for note in 0..8 {
-            state.push(KeyboardEvent::NoteOn {
-                note,
-                velocity: 1.0,
-            });
-            state.push(KeyboardEvent::NoteOff { note });
+            state.push(note_on(note));
+            state.push(note_off(note));
         }
 
         let notes = played(&state);
@@ -266,18 +353,12 @@ mod tests {
         // The ring is filled and drained, and then filled again, so that
         // the second batch lands in the slots the first batch used.
         for note in 0..CAPACITY as u8 {
-            state.push(KeyboardEvent::NoteOn {
-                note,
-                velocity: 1.0,
-            });
+            state.push(note_on(note));
         }
         assert_eq!(played(&state).len(), CAPACITY);
 
         for note in 0..CAPACITY as u8 {
-            state.push(KeyboardEvent::NoteOn {
-                note,
-                velocity: 1.0,
-            });
+            state.push(note_on(note));
         }
         let notes = played(&state);
 
@@ -293,10 +374,7 @@ mod tests {
     #[test]
     fn the_events_wait_for_the_next_block_when_the_queue_is_full() {
         let state = KeyboardState::new();
-        state.push(KeyboardEvent::NoteOn {
-            note: 60,
-            velocity: 1.0,
-        });
+        state.push(note_on(60));
 
         // The plugin's queue is full, so the event has to wait.
         let mut queue = vec![
@@ -328,6 +406,7 @@ mod tests {
         state.push(KeyboardEvent::NoteOn {
             note: 60,
             velocity: 0.0,
+            at: 0,
         });
 
         let notes = played(&state);

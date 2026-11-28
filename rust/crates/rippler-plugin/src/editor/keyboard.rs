@@ -12,7 +12,7 @@ use std::sync::Arc;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
 
 use crate::editor::theme::Theme;
-use crate::keyboard::{KeyboardEvent, KeyboardState};
+use crate::keyboard::KeyboardState;
 
 /// The lowest note the keyboard plays.
 pub(crate) const LOWEST_NOTE: u8 = 24;
@@ -281,17 +281,14 @@ impl Keyboard {
         self.release();
         if let Some(note) = hovered {
             self.held = Some(note);
-            self.state.push(KeyboardEvent::NoteOn {
-                note,
-                velocity: VELOCITY,
-            });
+            self.state.press(note, VELOCITY);
         }
     }
 
     /// Stops the note that is held down.
     fn release(&mut self) {
         if let Some(note) = self.held.take() {
-            self.state.push(KeyboardEvent::NoteOff { note });
+            self.state.release(note);
         }
     }
 

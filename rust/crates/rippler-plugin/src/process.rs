@@ -960,12 +960,7 @@ mod tests {
         let mut plugin = new_plugin();
 
         // The on-screen keyboard plays a note.
-        plugin
-            .keyboard
-            .push(crate::keyboard::KeyboardEvent::NoteOn {
-                note: 60,
-                velocity: 1.0,
-            });
+        plugin.keyboard.press(60, 1.0);
 
         let (left, right) = run(&mut plugin, 1024, &[]);
 
@@ -978,18 +973,11 @@ mod tests {
         let mut plugin = short_release_plugin();
 
         // The on-screen keyboard plays a note and lets it go.
-        plugin
-            .keyboard
-            .push(crate::keyboard::KeyboardEvent::NoteOn {
-                note: 60,
-                velocity: 1.0,
-            });
+        plugin.keyboard.press(60, 1.0);
         let (left, _) = run(&mut plugin, 1024, &[]);
         assert!(peak(&left) > 0.0, "the note did not make a sound");
 
-        plugin
-            .keyboard
-            .push(crate::keyboard::KeyboardEvent::NoteOff { note: 60 });
+        plugin.keyboard.release(60);
         run(&mut plugin, 64, &[]);
         run(&mut plugin, 4096, &[]);
         settle(&mut plugin);
@@ -1006,12 +994,7 @@ mod tests {
         let mut plugin = new_plugin();
 
         // The on-screen keyboard plays a note.
-        plugin
-            .keyboard
-            .push(crate::keyboard::KeyboardEvent::NoteOn {
-                note: 60,
-                velocity: 1.0,
-            });
+        plugin.keyboard.press(60, 1.0);
         let (left, _) = run(&mut plugin, 1024, &[]);
         assert!(peak(&left) > 0.0, "the note did not make a sound");
 
@@ -1021,13 +1004,9 @@ mod tests {
         // The notes that fill the queue are releases of notes that were
         // never pressed, so that they make no sound of their own.
         for note in 61..61 + crate::keyboard::CAPACITY as u8 {
-            plugin
-                .keyboard
-                .push(crate::keyboard::KeyboardEvent::NoteOff { note });
+            plugin.keyboard.release(note);
         }
-        plugin
-            .keyboard
-            .push(crate::keyboard::KeyboardEvent::NoteOff { note: 60 });
+        plugin.keyboard.release(60);
 
         run(&mut plugin, 1024, &[]);
         settle(&mut plugin);
@@ -1044,12 +1023,7 @@ mod tests {
         // The plugin was never activated, so it has no voices and no lookup
         // tables, and the block is left alone.
         let mut plugin = RipplerX::default();
-        plugin
-            .keyboard
-            .push(crate::keyboard::KeyboardEvent::NoteOn {
-                note: 60,
-                velocity: 1.0,
-            });
+        plugin.keyboard.press(60, 1.0);
 
         let (left, right) = run(&mut plugin, 1024, &[]);
 
@@ -1065,17 +1039,12 @@ mod tests {
     fn a_keyboard_note_is_handled_like_a_host_note() {
         // A note from the on-screen keyboard.
         let mut plugin = new_plugin();
-        plugin
-            .keyboard
-            .push(crate::keyboard::KeyboardEvent::NoteOn {
-                note: 60,
-                velocity: 1.0,
-            });
+        plugin.keyboard.press(60, 1.0);
         run(&mut plugin, 64, &[]);
 
         // The same note from the host.
         let mut host = new_plugin();
-        run(&mut host, 64, &[note_on(60, 0.8, 0)]);
+        run(&mut host, 64, &[note_on(60, 1.0, 0)]);
 
         // The two are handled the same way.
         assert_eq!(plugin.midi.press_count, host.midi.press_count);

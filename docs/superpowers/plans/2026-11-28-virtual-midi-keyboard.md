@@ -899,9 +899,17 @@ mod tests {
     fn a_black_key_takes_precedence_over_the_white_key_under_it() {
         let band = test_band();
 
-        // Just to the left of the middle of the C sharp is still the C.
+        // The black key is in front of the white key under it, so the note
+        // at the middle of the black key is the black one.
+        assert_eq!(note_at_x(black_centre(25), band), Some(25));
+
+        // Inside the black key, but away from its middle, it is still the
+        // black key.
+        assert_eq!(note_at_x(black_centre(25) - 4.0, band), Some(25));
+        assert_eq!(note_at_x(black_centre(25) + 4.0, band), Some(25));
+
+        // Just outside the black key, the white keys are there again.
         assert_eq!(note_at_x(black_centre(25) - 5.0, band), Some(24));
-        // Just to the right of it is the D.
         assert_eq!(note_at_x(black_centre(25) + 5.0, band), Some(26));
     }
 
@@ -953,6 +961,9 @@ pub(crate) const MARGIN: f32 = 10.0;
 pub(crate) const VELOCITY: f32 = 1.0;
 
 /// Whether the note is a black key.
+///
+/// The black keys are the notes a semitone above the white ones: the C
+/// sharp, the D sharp, the F sharp, the G sharp and the A sharp.
 const fn is_black(note: u8) -> bool {
     matches!(note % 12, 1 | 3 | 6 | 8 | 10)
 }
@@ -985,8 +996,8 @@ pub(crate) fn band(editor: Rect) -> Rect {
 }
 
 /// The width of a white key.
-fn white_width(band: Rect) -> f32 {
-    band.width() / WHITE_KEYS as f32
+fn white_width(area: Rect) -> f32 {
+    area.width() / WHITE_KEYS as f32
 }
 
 /// The number of white keys below the note.
@@ -1007,23 +1018,23 @@ fn white_note(index: usize) -> u8 {
 }
 
 /// The rectangle of a white key.
-fn white_rect(note: u8, band: Rect) -> Rect {
-    let width = white_width(band);
+fn white_rect(note: u8, area: Rect) -> Rect {
+    let width = white_width(area);
     Rect::from_min_size(
-        Pos2::new(band.left() + white_keys_below(note) as f32 * width, band.top()),
-        vec2(width, band.height()),
+        Pos2::new(area.left() + white_keys_below(note) as f32 * width, area.top()),
+        vec2(width, area.height()),
     )
 }
 
 /// The rectangle of a black key.
 ///
 /// The black key sits on the boundary between the two white keys around it.
-fn black_rect(note: u8, band: Rect) -> Rect {
-    let width = white_width(band);
-    let centre = band.left() + white_keys_below(note) as f32 * width;
+fn black_rect(note: u8, area: Rect) -> Rect {
+    let width = white_width(area);
+    let centre = area.left() + white_keys_below(note) as f32 * width;
     Rect::from_min_size(
-        Pos2::new(centre - width * BLACK_WIDTH / 2.0, band.top()),
-        vec2(width * BLACK_WIDTH, band.height() * BLACK_HEIGHT),
+        Pos2::new(centre - width * BLACK_WIDTH / 2.0, area.top()),
+        vec2(width * BLACK_WIDTH, area.height() * BLACK_HEIGHT),
     )
 }
 
@@ -1031,13 +1042,16 @@ fn black_rect(note: u8, band: Rect) -> Rect {
 ///
 /// The black keys are on top of the white ones, so they win where they
 /// overlap.
-fn note_at_x(x: f32, band: Rect) -> Option<u8> {
-    let local = x - band.left();
-    if local < 0.0 || local >= band.width() {
+///
+/// The band's left edge is inside it and its right edge is not, the way
+/// egui's `Rect::contains` works.
+fn note_at_x(x: f32, area: Rect) -> Option<u8> {
+    let local = x - area.left();
+    if local < 0.0 || local >= area.width() {
         return None;
     }
 
-    let width = white_width(band);
+    let width = white_width(area);
     for note in LOWEST_NOTE..=HIGHEST_NOTE {
         if !is_black(note) {
             continue;

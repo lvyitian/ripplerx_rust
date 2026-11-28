@@ -126,18 +126,21 @@ the right:
 | Lowest note | 24 (C0) | `setAvailableRange (24, 100)` |
 | Highest note | 100 (E6) | `setAvailableRange (24, 100)` |
 | White keys | 45, each 14 points wide | derived from the range |
-| Black keys | 32, each 60 % of a white key's width and 60 % of the band's height | JUCE's proportions |
+| Black keys | 32, each 70 % of a white key's width and 70 % of the band's height | JUCE's `blackNoteWidthRatio` and `blackNoteLengthRatio` |
 | Pressed key | `theme.active` | `COLOR_ACTIVE` |
 | Hovered key | `theme.active` at half the alpha | `COLOR_ACTIVE.withAlpha (0.5f)` |
 
-The white keys are laid out from left to right across the band. A black key is
-centred on the boundary between the two white keys around it. The geometry is
-computed by pure functions so that it can be tested without a screen:
+The white keys are laid out from left to right across the band. The black keys
+are **not** centred on the boundary between the two white keys around them:
+they sit where a real piano puts them, in the groups of two and of three, which
+is where the JUCE build puts them too. The geometry is computed by pure
+functions so that it can be tested without a screen:
 
 - `is_black(note)` — the black keys are the C♯, D♯, F♯, G♯ and A♯.
-- `white_keys_below(note)` — the number of white keys below the note.
-- `note_at_x(x, band)` — the note under a horizontal position, with the black
-  keys taking precedence over the white ones.
+- `note_position(note)` — where the note's left edge is, in white key widths.
+- `note_at(position, band)` — the note under a position. The black keys are only
+  in the top of the band, so the white key under one is played in the lower
+  part of it, the way the JUCE build plays it.
 - `key_rect(note, band)` — the rectangle of a key.
 
 ### Interaction
@@ -146,7 +149,9 @@ One `ui.interact` over the whole band, and the note under the pointer is worked
 out from the pointer's position. This is cheaper than 77 interactions and it
 gives the drag behaviour for free.
 
-- The pointer going down on a key sends a note-on.
+- The pointer going down on a key sends a note-on. The press must have
+  **begun** on the keyboard, so that dragging a knob across the editor does
+  not play notes.
 - Dragging to another key sends a note-off for the old key and a note-on for the
   new one, the way JUCE's keyboard follows the pointer.
 - The pointer coming up sends a note-off.
@@ -155,9 +160,8 @@ gives the drag behaviour for free.
 
 ### The state the widget keeps
 
-The widget holds the note it is holding down and the note the pointer was on
-when it went down. The note is released when the widget is dropped, which
-happens when the editor window is closed.
+The widget holds the note it is holding down. The note is released when the
+widget is dropped, which happens when the editor window is closed.
 
 ## 3. The editor — `crates/rippler-plugin/src/editor/mod.rs`
 
@@ -200,21 +204,23 @@ the model and the geometry, not against a rendered image.
 
 - The leftmost key is note 24 and the rightmost is note 100.
 - There are 45 white keys.
-- The key at a given *x* is the right note — the pure `note_at_x` function is
-  tested directly, at the left edge, the right edge, in the middle and on either
-  side of a black key's boundary.
-- The black keys take precedence over the white keys where they overlap.
+- Every note of the keyboard can be played — the pure `note_at` function is
+  tested directly, at every note's own place.
+- The black keys take precedence over the white keys where they overlap, and
+  the white key under a black one is played in the lower part of the band.
 
 ### The widget
 
 egui's test harness (`egui::__run_test_ctx`) runs the widget with a synthetic
 `RawInput`, so a mouse press on a key can be simulated and the note it produces
-asserted. The same harness covers the drag and the release.
+asserted. The same harness covers the drag, the release, the drag off the
+keyboard and the closing of the editor.
 
 ### The layout
 
 A test measures the height the panels need and checks that they fit in the 425
-points above the keyboard, so the keyboard can never grow over them.
+points above the keyboard, so the keyboard can never grow over them. It
+measures them with the editor's own font, the way the editor draws itself.
 
 To make the editor testable, `RipplerEditor`'s drawing is factored out of
 `NiceEguiApp::ui` into a method that takes a `&mut Ui` and no `Frame`.

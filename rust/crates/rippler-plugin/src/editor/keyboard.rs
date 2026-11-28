@@ -41,11 +41,34 @@ const WHITE_OUTLINE: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
 /// The outline of a black key.
 const BLACK_OUTLINE: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 
+/// The colour of a key's label.
+const LABEL: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+
 /// The width of a black key, as a fraction of a white key's width.
-const BLACK_WIDTH: f32 = 0.6;
+const BLACK_WIDTH: f32 = 0.7;
 
 /// The height of a black key, as a fraction of the band's height.
-const BLACK_HEIGHT: f32 = 0.6;
+const BLACK_HEIGHT: f32 = 0.7;
+
+/// Where a note sits within its octave, in white key widths.
+///
+/// The black keys are not centred on the boundary between the two white
+/// keys around them: they sit where a real piano puts them, in the groups
+/// of two and of three. This is the table the JUCE build uses.
+const NOTE_POSITIONS: [f32; 12] = [
+    0.0,             // C
+    1.0 - 0.7 * 0.6, // C sharp
+    1.0,             // D
+    2.0 - 0.7 * 0.4, // D sharp
+    2.0,             // E
+    3.0,             // F
+    4.0 - 0.7 * 0.7, // F sharp
+    4.0,             // G
+    5.0 - 0.7 * 0.5, // G sharp
+    5.0,             // A
+    6.0 - 0.7 * 0.3, // A sharp
+    6.0,             // B
+];
 
 /// Whether the note is a black key.
 ///
@@ -87,11 +110,6 @@ fn white_width(area: Rect) -> f32 {
     area.width() / WHITE_KEYS as f32
 }
 
-/// The number of white keys below the note.
-fn white_keys_below(note: u8) -> usize {
-    (LOWEST_NOTE..note).filter(|key| !is_black(*key)).count()
-}
-
 /// The note of the white key at the index.
 fn white_note(index: usize) -> u8 {
     let mut note = LOWEST_NOTE;
@@ -104,59 +122,92 @@ fn white_note(index: usize) -> u8 {
     note
 }
 
-/// The rectangle of a white key.
-fn white_rect(note: u8, area: Rect) -> Rect {
-    let width = white_width(area);
-    Rect::from_min_size(
-        Pos2::new(
-            area.left() + white_keys_below(note) as f32 * width,
-            area.top(),
-        ),
-        vec2(width, area.height()),
-    )
+/// The left edge of the note, in white key widths from the lowest note.
+fn note_position(note: u8) -> f32 {
+    let octaves = (note - LOWEST_NOTE) / 12;
+    octaves as f32 * 7.0 + NOTE_POSITIONS[(note % 12) as usize]
 }
 
-/// The rectangle of a black key.
+/// The rectangle of a key.
 ///
-/// The black key sits on the boundary between the two white keys around it.
-fn black_rect(note: u8, area: Rect) -> Rect {
+/// The black keys are only in the top of the band, and they are not
+/// centred on the boundary between the two white keys around them.
+fn key_rect(note: u8, area: Rect) -> Rect {
     let width = white_width(area);
-    let centre = area.left() + white_keys_below(note) as f32 * width;
-    Rect::from_min_size(
-        Pos2::new(centre - width * BLACK_WIDTH / 2.0, area.top()),
-        vec2(width * BLACK_WIDTH, area.height() * BLACK_HEIGHT),
-    )
+    let left = area.left() + note_position(note) * width;
+
+    if is_black(note) {
+        Rect::from_min_size(
+            Pos2::new(left, area.top()),
+            vec2(width * BLACK_WIDTH, area.height() * BLACK_HEIGHT),
+        )
+    } else {
+        Rect::from_min_size(Pos2::new(left, area.top()), vec2(width, area.height()))
+    }
 }
 
-/// The note at a horizontal position, if there is one.
+/// The note at a position, if there is one.
 ///
-/// The black keys are on top of the white ones, so they win where they
-/// overlap.
-///
-/// The band's left edge is inside it and its right edge is not, the way
-/// egui's `Rect::contains` works.
-fn note_at_x(x: f32, area: Rect) -> Option<u8> {
-    let local = x - area.left();
-    if local < 0.0 || local >= area.width() {
+/// The black keys are only in the top of the band, so the white key under
+/// them is played in the lower part of the band. The JUCE build does the
+/// same.
+fn note_at(pos: Pos2, area: Rect) -> Option<u8> {
+    if !area.contains(pos) {
         return None;
     }
 
-    let width = white_width(area);
-    for note in LOWEST_NOTE..=HIGHEST_NOTE {
-        if !is_black(note) {
-            continue;
-        }
-        let centre = white_keys_below(note) as f32 * width;
-        if (local - centre).abs() < width * BLACK_WIDTH / 2.0 {
-            return Some(note);
+    if pos.y < area.top() + area.height() * BLACK_HEIGHT {
+        for note in LOWEST_NOTE..=HIGHEST_NOTE {
+            if is_black(note) && key_rect(note, area).contains(pos) {
+                return Some(note);
+            }
         }
     }
 
-    let index = (local / width) as usize;
+    // The white key the position is on.
+    let width = white_width(area);
+    let index = ((pos.x - area.left()) / width) as usize;
     if index >= WHITE_KEYS {
         return None;
     }
     Some(white_note(index))
+}
+
+/// The label of the key, if it has one.
+///
+/// The JUCE build writes the note's name on the C keys, so that the octaves
+/// can be seen. The middle C is the third octave, the way the JUCE build
+/// has it.
+fn octave_label(note: u8) -> String {
+    if note % 12 != 0 {
+        return String::new();
+    }
+
+    let octave = (note as i32 - LOWEST_NOTE as i32) / 12;
+    format!("C{octave}")
+}
+
+/// Draws the label of a key.
+///
+/// The label is drawn at the bottom of the key, the way the JUCE build
+/// draws it.
+fn label(painter: &egui::Painter, note: u8, rect: Rect) {
+    let text = octave_label(note);
+    if text.is_empty() {
+        return;
+    }
+
+    // The JUCE build's label is at most 12 points high, and at most nine
+    // tenths of a key's width.
+    let height = 12.0_f32.min(rect.width() * 0.9);
+
+    painter.text(
+        Pos2::new(rect.center().x, rect.bottom() - 2.0),
+        egui::Align2::CENTER_BOTTOM,
+        text,
+        egui::FontId::proportional(height),
+        LABEL,
+    );
 }
 
 /// The on-screen keyboard.
@@ -206,7 +257,7 @@ impl Keyboard {
         // that a key can never stay pressed.
         let hovered = position
             .filter(|pos| area.contains(*pos))
-            .and_then(|pos| note_at_x(pos.x, area));
+            .and_then(|pos| note_at(pos, area));
 
         self.play(down, hovered);
         self.paint(ui, area, theme, hovered);
@@ -251,9 +302,10 @@ impl Keyboard {
         // The white keys.
         for index in 0..WHITE_KEYS {
             let note = white_note(index);
-            let rect = white_rect(note, area);
+            let rect = key_rect(note, area);
             painter.rect_filled(rect, 0.0, self.fill(note, theme, WHITE));
             self.hover(painter, rect, note, hovered, theme);
+            label(painter, note, rect);
             painter.rect_stroke(
                 rect,
                 0.0,
@@ -267,7 +319,7 @@ impl Keyboard {
             if !is_black(note) {
                 continue;
             }
-            let rect = black_rect(note, area);
+            let rect = key_rect(note, area);
             painter.rect_filled(rect, 0.0, self.fill(note, theme, BLACK));
             self.hover(painter, rect, note, hovered, theme);
             painter.rect_stroke(
@@ -346,13 +398,60 @@ mod tests {
     /// The middle of a white key.
     fn white_centre(note: u8) -> f32 {
         let band = test_band();
-        white_rect(note, band).center().x
+        key_rect(note, band).center().x
     }
 
     /// The middle of a black key.
     fn black_centre(note: u8) -> f32 {
         let band = test_band();
-        black_rect(note, band).center().x
+        key_rect(note, band).center().x
+    }
+
+    #[test]
+    fn the_black_keys_are_the_size_the_juce_build_uses() {
+        // The JUCE build's black keys are 70 % of a white key's width and
+        // 70 % of the keyboard's height.
+        assert_eq!(BLACK_WIDTH, 0.7);
+        assert_eq!(BLACK_HEIGHT, 0.7);
+    }
+
+    #[test]
+    fn a_black_key_is_not_centred_on_the_boundary() {
+        let band = test_band();
+
+        // The C sharp starts at 0.58 of a white key's width and is 0.7
+        // wide, so it crosses the boundary between the C and the D.
+        let rect = key_rect(25, band);
+        let width = band.width() / WHITE_KEYS as f32;
+
+        assert!((rect.left() - (band.left() + 0.58 * width)).abs() < 0.001);
+        assert!((rect.width() - 0.7 * width).abs() < 0.001);
+    }
+
+    #[test]
+    fn the_note_in_the_lower_part_of_a_black_key_is_the_white_one() {
+        let band = test_band();
+        let width = band.width() / WHITE_KEYS as f32;
+
+        // The C sharp, in the top of the band.
+        let top = Pos2::new(band.left() + 0.58 * width, band.top() + 5.0);
+        assert_eq!(note_at(top, band), Some(25));
+
+        // The same place, in the lower part of the band, where the black
+        // key is not. The white key under it is played, the way the JUCE
+        // build does it.
+        let bottom = Pos2::new(band.left() + 0.58 * width, band.bottom() - 5.0);
+        assert_eq!(note_at(bottom, band), Some(24));
+    }
+
+    #[test]
+    fn the_c_keys_are_labelled_with_their_octave() {
+        // The JUCE build counts the middle C as the third octave, so the
+        // C keys are labelled C0 to C6.
+        assert_eq!(octave_label(24), "C0");
+        assert_eq!(octave_label(60), "C3");
+        assert_eq!(octave_label(96), "C6");
+        assert_eq!(octave_label(61), "", "a key that is not a C has no label");
     }
 
     #[test]
@@ -404,54 +503,89 @@ mod tests {
     }
 
     #[test]
-    fn a_black_key_sits_on_the_boundary_of_two_white_keys() {
-        // The C sharp sits between the C and the D.
+    fn a_black_key_crosses_the_boundary_of_two_white_keys() {
+        // The C sharp crosses the boundary between the C and the D, the
+        // way it does on a real piano.
         assert_eq!(white_centre(24), 17.0);
         assert_eq!(white_centre(26), 31.0);
-        assert_eq!(black_centre(25), 24.0);
+
+        // The black key is 0.7 of a white key wide, and it starts at 0.58
+        // of a white key's width, so it is 18.12 to 27.92 in the band.
+        let rect = key_rect(25, test_band());
+        assert!((rect.left() - 18.12).abs() < 0.001);
+        assert!((rect.right() - 27.92).abs() < 0.001);
     }
 
     #[test]
     fn the_note_at_a_position_is_the_white_key_that_is_there() {
         let band = test_band();
 
-        assert_eq!(note_at_x(white_centre(24), band), Some(24));
-        assert_eq!(note_at_x(white_centre(60), band), Some(60));
-        assert_eq!(note_at_x(white_centre(100), band), Some(100));
+        assert_eq!(
+            note_at(Pos2::new(white_centre(24), band.center().y), band),
+            Some(24)
+        );
+        assert_eq!(
+            note_at(Pos2::new(white_centre(60), band.center().y), band),
+            Some(60)
+        );
+        assert_eq!(
+            note_at(Pos2::new(white_centre(100), band.center().y), band),
+            Some(100)
+        );
     }
 
     #[test]
     fn the_note_at_a_position_is_the_black_key_that_is_there() {
         let band = test_band();
+        let top = band.top() + 5.0;
 
-        assert_eq!(note_at_x(black_centre(25), band), Some(25));
-        assert_eq!(note_at_x(black_centre(61), band), Some(61));
+        assert_eq!(note_at(Pos2::new(black_centre(25), top), band), Some(25));
+        assert_eq!(note_at(Pos2::new(black_centre(61), top), band), Some(61));
     }
 
     #[test]
     fn a_black_key_takes_precedence_over_the_white_key_under_it() {
         let band = test_band();
+        let top = band.top() + 5.0;
 
         // The black key is in front of the white key under it, so the note
         // at the middle of the black key is the black one.
-        assert_eq!(note_at_x(black_centre(25), band), Some(25));
+        assert_eq!(note_at(Pos2::new(black_centre(25), top), band), Some(25));
 
         // Inside the black key, but away from its middle, it is still the
         // black key.
-        assert_eq!(note_at_x(black_centre(25) - 4.0, band), Some(25));
-        assert_eq!(note_at_x(black_centre(25) + 4.0, band), Some(25));
+        assert_eq!(
+            note_at(Pos2::new(black_centre(25) - 4.0, top), band),
+            Some(25)
+        );
+        assert_eq!(
+            note_at(Pos2::new(black_centre(25) + 4.0, top), band),
+            Some(25)
+        );
 
         // Just outside the black key, the white keys are there again.
-        assert_eq!(note_at_x(black_centre(25) - 5.0, band), Some(24));
-        assert_eq!(note_at_x(black_centre(25) + 5.0, band), Some(26));
+        assert_eq!(
+            note_at(Pos2::new(black_centre(25) - 5.0, top), band),
+            Some(24)
+        );
+        assert_eq!(
+            note_at(Pos2::new(black_centre(25) + 5.0, top), band),
+            Some(26)
+        );
     }
 
     #[test]
     fn there_is_no_note_outside_the_band() {
         let band = test_band();
 
-        assert_eq!(note_at_x(band.left() - 1.0, band), None);
-        assert_eq!(note_at_x(band.right(), band), None);
+        assert_eq!(
+            note_at(Pos2::new(band.left() - 1.0, band.center().y), band),
+            None
+        );
+        assert_eq!(
+            note_at(Pos2::new(band.center().x, band.bottom() + 1.0), band),
+            None
+        );
     }
 
     /// The notes the keyboard played, as the plugin would see them.
@@ -535,7 +669,7 @@ mod tests {
         assert_eq!(notes[0].kind, crate::process::MidiMsgType::NoteOn);
 
         // The note that is played is the one under the pointer.
-        assert_eq!(notes[0].note, note_at_x(pos.x, band).unwrap() as i32);
+        assert_eq!(notes[0].note, note_at(pos, band).unwrap() as i32);
     }
 
     #[test]
@@ -658,14 +792,14 @@ mod tests {
         let band = test_band();
 
         for note in LOWEST_NOTE..=HIGHEST_NOTE {
-            let centre = if is_black(note) {
-                black_centre(note)
+            let pos = if is_black(note) {
+                Pos2::new(black_centre(note), band.top() + 5.0)
             } else {
-                white_centre(note)
+                Pos2::new(white_centre(note), band.center().y)
             };
 
             assert_eq!(
-                note_at_x(centre, band),
+                note_at(pos, band),
                 Some(note),
                 "the note {} cannot be played",
                 note

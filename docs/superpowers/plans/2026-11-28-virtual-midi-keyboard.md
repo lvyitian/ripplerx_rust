@@ -792,7 +792,7 @@ Create `rust/crates/rippler-plugin/src/editor/keyboard.rs`:
 ```rust
 //! The on-screen MIDI keyboard.
 
-use egui::{Rect, Vec2};
+use egui::{Pos2, Rect, Vec2};
 
 #[cfg(test)]
 mod tests {
@@ -802,7 +802,7 @@ mod tests {
     ///
     /// `Rect::from_min_size` is not a `const fn`, so this is a function.
     fn editor_rect() -> Rect {
-        Rect::from_min_size(Vec2::ZERO, vec2(650.0, 485.0))
+        Rect::from_min_size(Pos2::ZERO, vec2(650.0, 485.0))
     }
 
     /// The band the keyboard is drawn in.
@@ -935,7 +935,7 @@ Add the implementation above the tests in `rust/crates/rippler-plugin/src/editor
 //! The keyboard is drawn in a band at the bottom of the editor, the way it
 //! is in the JUCE editor, and it plays the notes from 24 to 100.
 
-use egui::{Rect, Vec2};
+use egui::{Pos2, Rect, Vec2};
 
 /// The lowest note the keyboard plays.
 pub(crate) const LOWEST_NOTE: u8 = 24;
@@ -979,7 +979,7 @@ const fn count_white_keys() -> usize {
 /// the right, the way the JUCE editor puts the keyboard there.
 pub(crate) fn band(editor: Rect) -> Rect {
     Rect::from_min_size(
-        vec2(editor.left() + MARGIN, editor.bottom() - HEIGHT),
+        Pos2::new(editor.left() + MARGIN, editor.bottom() - HEIGHT),
         vec2(editor.width() - 2.0 * MARGIN, HEIGHT),
     )
 }
@@ -1010,7 +1010,7 @@ fn white_note(index: usize) -> u8 {
 fn white_rect(note: u8, band: Rect) -> Rect {
     let width = white_width(band);
     Rect::from_min_size(
-        vec2(band.left() + white_keys_below(note) as f32 * width, band.top()),
+        Pos2::new(band.left() + white_keys_below(note) as f32 * width, band.top()),
         vec2(width, band.height()),
     )
 }
@@ -1022,7 +1022,7 @@ fn black_rect(note: u8, band: Rect) -> Rect {
     let width = white_width(band);
     let centre = band.left() + white_keys_below(note) as f32 * width;
     Rect::from_min_size(
-        vec2(centre - width * BLACK_WIDTH / 2.0, band.top()),
+        Pos2::new(centre - width * BLACK_WIDTH / 2.0, band.top()),
         vec2(width * BLACK_WIDTH, band.height() * BLACK_HEIGHT),
     )
 }
@@ -1454,7 +1454,7 @@ Add these to the `tests` module of `rust/crates/rippler-plugin/src/editor/mod.rs
     fn the_panels_fit_above_the_keyboard() {
         let (mut editor, context) = open_editor();
 
-        let rect = Rect::from_min_size(Vec2::ZERO, vec2(650.0, 485.0));
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(650.0, 485.0));
         let mut used = Rect::ZERO;
 
         let output = context.run_ui(
@@ -1491,7 +1491,7 @@ In `rust/crates/rippler-plugin/src/editor/mod.rs`:
 Add the import:
 
 ```rust
-use egui::{Context, Rect, Ui, Vec2};
+use egui::{Context, Pos2, Rect, Ui, Vec2};
 ```
 
 Add the `keyboard` field to `OpenState`:
@@ -1610,7 +1610,7 @@ impl RipplerEditor {
         // above it.
         let editor = ui.max_rect();
         let band = keyboard::band(editor);
-        let above = Rect::from_min_max(editor.min, vec2(editor.right(), band.top()));
+        let above = Rect::from_min_max(editor.min, Pos2::new(editor.right(), band.top()));
 
         let mut used = Rect::ZERO;
         ui.allocate_ui_with_layout(

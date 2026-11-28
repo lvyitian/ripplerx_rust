@@ -220,6 +220,18 @@ impl RipplerX {
         // note that starts in this block already uses the new parameters.
         self.apply_parameters(&block);
 
+        // The notes the on-screen keyboard played are added to the queue,
+        // the way the JUCE build merges the keyboard's messages into the
+        // host's.
+        self.keyboard.drain_into(&mut self.midi.queue);
+
+        // A note that was dropped would leave its voice sounding, so the
+        // voices are cleared. It cannot happen in practice: the queue holds
+        // far more notes than a user can play between two blocks.
+        if self.keyboard.take_dropped() > 0 {
+            self.clear_voices();
+        }
+
         let Self {
             voices,
             sampler,
@@ -936,6 +948,90 @@ mod tests {
         assert!(
             peak(&left) > 0.0,
             "the note did not make a sound after the plugin was activated again"
+        );
+    }
+
+    #[test]
+    fn a_note_from_the_keyboard_makes_a_sound() {
+        let mut plugin = new_plugin();
+
+        // The on-screen keyboard plays a note.
+        plugin
+            .keyboard
+            .push(crate::keyboard::KeyboardEvent::NoteOn {
+                note: 60,
+                velocity: 1.0,
+            });
+
+        let (left, right) = run(&mut plugin, 1024, &[]);
+
+        assert!(peak(&left) > 0.0, "the note did not make a sound");
+        assert!(peak(&right) > 0.0, "the note did not make a sound");
+    }
+
+    #[test]
+    fn the_keyboard_releases_its_note() {
+        let mut plugin = short_release_plugin();
+
+        // The on-screen keyboard plays a note and lets it go.
+        plugin
+            .keyboard
+            .push(crate::keyboard::KeyboardEvent::NoteOn {
+                note: 60,
+                velocity: 1.0,
+            });
+        let (left, _) = run(&mut plugin, 1024, &[]);
+        assert!(peak(&left) > 0.0, "the note did not make a sound");
+
+        plugin
+            .keyboard
+            .push(crate::keyboard::KeyboardEvent::NoteOff { note: 60 });
+        run(&mut plugin, 64, &[]);
+        run(&mut plugin, 4096, &[]);
+        settle(&mut plugin);
+        let (left, _) = run(&mut plugin, 1024, &[]);
+        assert!(
+            peak(&left) < 1e-6,
+            "the voice is still sounding: {}",
+            peak(&left)
+        );
+    }
+
+    #[test]
+    fn a_dropped_note_clears_the_voices() {
+        let mut plugin = new_plugin();
+
+        // The on-screen keyboard plays a note.
+        plugin
+            .keyboard
+            .push(crate::keyboard::KeyboardEvent::NoteOn {
+                note: 60,
+                velocity: 1.0,
+            });
+        let (left, _) = run(&mut plugin, 1024, &[]);
+        assert!(peak(&left) > 0.0, "the note did not make a sound");
+
+        // The queue fills up, so the note-off is dropped. The voice of the
+        // note would keep sounding, so the voices are cleared.
+        //
+        // The notes that fill the queue are releases of notes that were
+        // never pressed, so that they make no sound of their own.
+        for note in 61..61 + crate::keyboard::CAPACITY as u8 {
+            plugin
+                .keyboard
+                .push(crate::keyboard::KeyboardEvent::NoteOff { note });
+        }
+        plugin
+            .keyboard
+            .push(crate::keyboard::KeyboardEvent::NoteOff { note: 60 });
+
+        run(&mut plugin, 1024, &[]);
+        settle(&mut plugin);
+        let (left, _) = run(&mut plugin, 1024, &[]);
+        assert!(
+            peak(&left) < 1e-6,
+            "the voice is still sounding: {}",
+            peak(&left)
         );
     }
 

@@ -66,6 +66,7 @@ use rippler_params::params::RipplerParams;
 use crate::background::Background;
 use crate::editor::settings::Settings;
 use crate::editor::theme::Theme;
+use crate::keyboard::KeyboardState;
 use crate::params::UserSample;
 
 /// The size of the editor, in points.
@@ -381,6 +382,8 @@ pub struct EditorState {
     meter: Arc<AtomicF32>,
     /// The work the editor hands to the background thread.
     background: Background,
+    /// The state the on-screen keyboard and the plugin share.
+    keyboard: Arc<KeyboardState>,
     /// The program the patch menu shows.
     ///
     /// It is the index of the factory preset the editor is on, or `-1` when
@@ -404,6 +407,7 @@ impl EditorState {
         meter: Arc<AtomicF32>,
         user_sample: Arc<Mutex<Option<UserSample>>>,
         background: Background,
+        keyboard: Arc<KeyboardState>,
     ) -> Self {
         Self {
             params,
@@ -413,6 +417,7 @@ impl EditorState {
             meter,
             user_sample,
             background,
+            keyboard,
             current_program: Arc::new(AtomicI32::new(NO_PROGRAM)),
             bindings: Arc::new(Mutex::new(Vec::new())),
         }
@@ -426,6 +431,11 @@ impl EditorState {
     /// The work the editor hands to the background thread.
     pub(crate) fn background(&self) -> &Background {
         &self.background
+    }
+
+    /// The state the on-screen keyboard and the plugin share.
+    pub fn keyboard(&self) -> &Arc<KeyboardState> {
+        &self.keyboard
     }
 
     /// The program the patch menu shows.
@@ -607,6 +617,7 @@ mod tests {
             Arc::new(AtomicF32::new(0.0)),
             Arc::new(Mutex::new(None)),
             Background::default(),
+            Arc::new(KeyboardState::new()),
         )
     }
 

@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::background::{Background, BackgroundTask};
 use crate::editor::{EDITOR_SIZE, EditorState, RipplerEditor};
+use crate::keyboard::KeyboardState;
 use crate::params::{
     MALLET_TYPE_COUNT, ParamState, PreparedSample, UserSample, prepare_internal_samples,
 };
@@ -122,6 +123,11 @@ pub struct RipplerX {
     user_sample: Arc<Mutex<Option<UserSample>>>,
     /// The work the editor hands to the background thread.
     background: Background,
+    /// The state the on-screen keyboard and the plugin share.
+    ///
+    /// The editor is the only writer and the audio thread is the only
+    /// reader, so the two do not need a lock.
+    keyboard: Arc<KeyboardState>,
 }
 
 impl Default for RipplerX {
@@ -144,6 +150,7 @@ impl Default for RipplerX {
         let meter = Arc::new(AtomicF32::new(0.0));
         let user_sample = Arc::new(Mutex::new(None));
         let background = Background::default();
+        let keyboard = Arc::new(KeyboardState::new());
 
         // The editor opens at the scale the user chose last.
         let ui_scale = settings
@@ -159,6 +166,7 @@ impl Default for RipplerX {
             meter.clone(),
             user_sample.clone(),
             background.clone(),
+            keyboard.clone(),
         ));
 
         Self {
@@ -190,6 +198,7 @@ impl Default for RipplerX {
             meter,
             user_sample,
             background,
+            keyboard,
         }
     }
 }
@@ -438,5 +447,12 @@ mod tests {
     #[test]
     fn the_version_is_the_crates_version() {
         assert_eq!(<RipplerX as Plugin>::VERSION, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn the_plugin_has_no_midi_output_bus() {
+        // The keyboard's notes stay inside the plugin, so the plugin does
+        // not send anything to the host.
+        assert_eq!(<RipplerX as Plugin>::MIDI_OUTPUT, MidiConfig::None);
     }
 }

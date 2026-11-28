@@ -1226,7 +1226,7 @@ Add the imports to the top of `rust/crates/rippler-plugin/src/editor/keyboard.rs
 ```rust
 use std::sync::Arc;
 
-use egui::{Color32, Context, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
 
 use crate::editor::theme::Theme;
 use crate::keyboard::{KeyboardEvent, KeyboardState};
@@ -1275,11 +1275,15 @@ impl Keyboard {
     pub(crate) fn draw(&mut self, ui: &mut Ui, area: Rect, theme: &Theme) {
         // The keyboard is a widget of its own, so that a click on it does
         // not reach the host's window.
-        let _ = ui.interact(area, ui.id().with("keyboard"), Sense::click_and_drag());
+        let _ = ui.interact(
+            area,
+            ui.scope_id().with("keyboard"),
+            Sense::click_and_drag(),
+        );
 
         // Where the pointer is, and whether a button is down.
         let (down, position) = ui
-            .ctx
+            .ctx()
             .input(|input| (input.pointer.any_down(), input.pointer.hover_pos()));
         let hovered = position.and_then(|pos| note_at_x(pos.x, area));
 
@@ -1343,7 +1347,12 @@ impl Keyboard {
             let note = white_note(index);
             let rect = white_rect(note, area);
             painter.rect_filled(rect, 0.0, self.colour(note, hovered, theme, WHITE));
-            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, WHITE_OUTLINE));
+            painter.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0, WHITE_OUTLINE),
+                StrokeKind::Inside,
+            );
         }
 
         // The black keys, on top of the white ones.
@@ -1353,7 +1362,12 @@ impl Keyboard {
             }
             let rect = black_rect(note, area);
             painter.rect_filled(rect, 0.0, self.colour(note, hovered, theme, BLACK));
-            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, BLACK_OUTLINE));
+            painter.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0, BLACK_OUTLINE),
+                StrokeKind::Inside,
+            );
         }
     }
 

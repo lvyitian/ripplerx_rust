@@ -1273,6 +1273,24 @@ Add these tests to the `tests` module of `rust/crates/rippler-plugin/src/editor/
     }
 
     #[test]
+    #[test]
+    fn a_press_that_starts_off_the_keyboard_plays_nothing_even_when_it_is_dragged_onto_it() {
+        let band = test_band();
+
+        // The press starts above the keyboard, the way a drag of a knob
+        // does, and the pointer is then dragged across the keyboard.
+        let notes = draw_with_frames(vec![
+            press(egui::Pos2::new(band.center().x, band.top() - 50.0)),
+            move_to(band.center()),
+        ]);
+
+        assert!(
+            notes.is_empty(),
+            "a drag that started off the keyboard played a note: {:?}",
+            notes
+        );
+    }
+
     fn closing_the_keyboard_releases_its_note() {
         let state = Arc::new(crate::keyboard::KeyboardState::new());
         let mut keyboard = Keyboard::new(state.clone());

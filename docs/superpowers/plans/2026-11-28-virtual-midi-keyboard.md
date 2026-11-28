@@ -1,0 +1,1485 @@
+# Virtual MIDI Keyboard Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Add the JUCE editor's on-screen piano keyboard to the Rust port's egui editor, with the keyboard's notes staying inside the plugin.
+
+**Architecture:** A new `keyboard` module holds a lock-free single-producer single-consumer ring buffer that carries note events from the editor's GUI thread to the plugin's audio thread. The audio thread drains the buffer into the plugin's existing MIDI queue, so a keyboard note is handled exactly like a note from the host. A new `editor::keyboard` module draws the piano keys with egui's painter and turns pointer input into note events.
+
+**Tech Stack:** Rust 2024 (nightly toolchain, `rust/rust-toolchain.toml`), egui 0.37, nice-plug 0.4, `cargo test` for the unit tests.
+
+**Design:** `docs/superpowers/specs/2026-11-28-virtual-midi-keyboard-design.md`
+
+**Reference implementation:** the JUCE build — `src/PluginEditor.cpp:684-695` (the widget) and `src/PluginProcessor.cpp:689` (the processor's side).
+
+---
+
+## File structure
+
+| File | Responsibility |
+|---|---|
+| `rust/crates/rippler-plugin/src/keyboard.rs` | **Create.** The state the editor and the plugin share: `KeyboardEvent` and `KeyboardState`, the lock-free ring buffer between the GUI thread and the audio thread. |
+| `rust/crates/rippler-plugin/src/editor/keyboard.rs` | **Create.** The widget: the geometry of the keys (pure functions), the painting, and the pointer handling. |
+| `rust/crates/rippler-plugin/src/lib.rs` | **Modify.** Own the `KeyboardState`, hand it to the editor, declare the new modules. |
+| `rust/crates/rippler-plugin/src/process.rs` | **Modify.** Drain the keyboard's events into the MIDI queue at the start of every block. |
+| `rust/crates/rippler-plugin/src/editor/mod.rs` | **Modify.** Own the keyboard's widget, give the panels the area above the keyboard, and rewrite the module documentation. |
+
+---
+
+### Task 1: The keyboard state
+
+The state the editor and the plugin share: a lock-free ring buffer that carries the notes from the GUI thread to the audio thread.
+
+**Files:**
+- Create: `rust/crates/rippler-plugin/src/keyboard.rs`
+- Modify: `rust/crates/rippler-plugin/src/lib.rs` (add the module declaration)
+
+- [ ] **Step 1: Write the failing test**
+
+Create `rust/crates/rippler-plugin/src/keyboard.rs` with the tests and nothing else:
+
+```rust
+//! The state the on-screen keyboard and the plugin share.
+//!
+//! Port of `juce::MidiKeyboardState`, which the JUCE build keeps in the
+//! processor and shares with the editor's `juce::MidiKeyboardComponent`. The
+//! processor drains the state into its own MIDI queue every block, so the
+//! keyboard's notes never leave the plugin.
+
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::process::{MIDI_QUEUE_CAPACITY, MidiMsg, MidiMsgType};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The notes the state played, as the plugin would see them.
+    fn played(state: &KeyboardState) -> Vec<MidiMsg> {
+        let mut queue = Vec::new();
+        state.drain_into(&mut queue);
+        queue
+    }
+
+    #[test]
+    fn the_events_come_out_in_the_order_they_went_in() {
+        let state = KeyboardState::new();
+        state.push(KeyboardEvent::NoteOn { note: 60, velocity: 1.0 });
+        state.push(KeyboardEvent::NoteOff { note: 60 });
+
+        let notes = played(&state);
+
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].kind, MidiMsgType::NoteOn);
+        assert_eq!(notes[0].note, 60);
+        assert_eq!(notes[0].vel, 1.0);
+        assert_eq!(notes[1].kind, MidiMsgType::NoteOff);
+        assert_eq!(notes[1].note, 60);
+    }
+
+    #[test]
+    fn the_notes_are_only_played_once() {
+        let state = KeyboardState::new();
+        state.push(KeyboardEvent::NoteOn { note: 60, velocity: 1.0 });
+
+        assert_eq!(played(&state).len(), 1);
+        assert_eq!(played(&state).len(), 0);
+    }
+
+    #[test]
+    fn a_full_queue_drops_the_event() {
+        let state = KeyboardState::new();
+        for note in 0..CAPACITY as u8 {
+            state.push(KeyboardEvent::NoteOn { note, velocity: 1.0 });
+        }
+        state.push(KeyboardEvent::NoteOn { note: 127, velocity: 1.0 });
+
+        assert_eq!(state.dropped(), 1);
+        assert_eq!(played(&state).len(), CAPACITY);
+    }
+
+    #[test]
+    fn a_note_and_its_release_are_not_reordered() {
+        let state = KeyboardState::new();
+        for note in 0..8 {
+            state.push(KeyboardEvent::NoteOn { note, velocity: 1.0 });
+            state.push(KeyboardEvent::NoteOff { note });
+        }
+
+        let notes = played(&state);
+
+        for pair in notes.chunks(2) {
+            assert_eq!(pair[0].kind, MidiMsgType::NoteOn);
+            assert_eq!(pair[1].kind, MidiMsgType::NoteOff);
+            assert_eq!(pair[0].note, pair[1].note);
+        }
+    }
+}
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `cd rust && cargo test -p rippler-plugin --release keyboard`
+
+Expected: FAIL to compile — `cannot find type 'KeyboardState' in this scope`.
+
+- [ ] **Step 3: Write the implementation**
+
+Replace the tests' `use super::*;` preamble in `rust/crates/rippler-plugin/src/keyboard.rs` with the implementation, keeping the tests below it:
+
+```rust
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::process::{MIDI_QUEUE_CAPACITY, MidiMsg, MidiMsgType};
+
+/// The number of events the queue holds.
+///
+/// A user cannot play more than a handful of notes between two blocks, so
+/// this is generous.
+const CAPACITY: usize = 64;
+
+/// An event that is not a note.
+const EMPTY: KeyboardEvent = KeyboardEvent::NoteOff { note: 0 };
+
+/// A note the on-screen keyboard played.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum KeyboardEvent {
+    /// A key was pressed.
+    NoteOn {
+        /// The note that was pressed.
+        note: u8,
+        /// How hard the key was pressed.
+        velocity: f32,
+    },
+    /// A key was released.
+    NoteOff {
+        /// The note that was released.
+        note: u8,
+    },
+}
+
+impl KeyboardEvent {
+    /// The note the event is about.
+    pub(crate) fn note(&self) -> u8 {
+        match self {
+            KeyboardEvent::NoteOn { note, .. } | KeyboardEvent::NoteOff { note } => *note,
+        }
+    }
+}
+
+/// The state the on-screen keyboard and the plugin share.
+///
+/// The editor is the only writer and the plugin's audio thread is the only
+/// reader, so the queue between them needs no lock.
+pub(crate) struct KeyboardState {
+    /// The events, in a ring.
+    events: UnsafeCell<[KeyboardEvent; CAPACITY]>,
+    /// The number of events that have been written.
+    written: AtomicUsize,
+    /// The number of events that have been read.
+    read: AtomicUsize,
+    /// The number of events that were dropped because the queue was full.
+    dropped: AtomicUsize,
+}
+
+// SAFETY: the editor thread writes the events and the audio thread reads
+// them, and the two never touch the same slot at the same time. The reader
+// only reads a slot that the writer has published, and the writer only
+// writes a slot that the reader has released.
+unsafe impl Sync for KeyboardState {}
+
+impl KeyboardState {
+    /// An empty state.
+    pub(crate) fn new() -> Self {
+        Self {
+            events: UnsafeCell::new([EMPTY; CAPACITY]),
+            written: AtomicUsize::new(0),
+            read: AtomicUsize::new(0),
+            dropped: AtomicUsize::new(0),
+        }
+    }
+
+    /// Adds an event to the queue.
+    ///
+    /// This is called by the editor, on the GUI thread.
+    pub(crate) fn push(&self, event: KeyboardEvent) {
+        let written = self.written.load(Ordering::Relaxed);
+        let read = self.read.load(Ordering::Acquire);
+
+        if written - read >= CAPACITY {
+            // The queue is full, so the event is dropped. It cannot
+            // overflow in practice: a user cannot play more than a
+            // handful of notes between two blocks.
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        let index = written % CAPACITY;
+        // SAFETY: the editor is the only writer, and the reader cannot have
+        // read this slot yet, because the reader is behind the writer.
+        unsafe {
+            (*self.events.get())[index] = event;
+        }
+        self.written.store(written + 1, Ordering::Release);
+    }
+
+    /// Moves the events into the plugin's MIDI queue.
+    ///
+    /// This is called by the plugin, on the audio thread. It does not
+    /// allocate: the queue was reserved when the plugin was activated.
+    pub(crate) fn drain_into(&self, queue: &mut Vec<MidiMsg>) {
+        let mut read = self.read.load(Ordering::Relaxed);
+        let written = self.written.load(Ordering::Acquire);
+
+        while read != written {
+            if queue.len() >= MIDI_QUEUE_CAPACITY {
+                // The queue is full, so the rest of the events wait for
+                // the next block.
+                break;
+            }
+
+            let index = read % CAPACITY;
+            // SAFETY: the reader is behind the writer, so this slot holds
+            // the event the editor wrote.
+            let event = unsafe { (*self.events.get())[index] };
+
+            let (kind, velocity) = match event {
+                KeyboardEvent::NoteOn { velocity, .. } => (MidiMsgType::NoteOn, velocity),
+                KeyboardEvent::NoteOff { .. } => (MidiMsgType::NoteOff, 0.0),
+            };
+
+            queue.push(MidiMsg {
+                offset: 0,
+                kind,
+                note: event.note() as i32,
+                vel: velocity as f64,
+            });
+
+            read += 1;
+            self.read.store(read, Ordering::Release);
+        }
+    }
+
+    /// The number of events that were dropped because the queue was full.
+    pub(crate) fn dropped(&self) -> usize {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+```
+
+Declare the module in `rust/crates/rippler-plugin/src/lib.rs`, next to the other module declarations:
+
+```rust
+pub mod background;
+pub mod block_params;
+pub mod editor;
+pub mod identity;
+pub mod keyboard;
+pub mod params;
+pub mod process;
+pub mod tuning;
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `cd rust && cargo test -p rippler-plugin --release keyboard`
+
+Expected: PASS — 4 tests.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add rust/crates/rippler-plugin/src/keyboard.rs rust/crates/rippler-plugin/src/lib.rs
+git commit -m "feat(plugin): add the state the on-screen keyboard shares"
+```
+
+---
+
+### Task 2: The plugin plays the keyboard's notes
+
+The plugin owns the state, hands it to the editor, and drains it into its MIDI queue at the start of every block.
+
+**Files:**
+- Modify: `rust/crates/rippler-plugin/src/lib.rs`
+- Modify: `rust/crates/rippler-plugin/src/process.rs`
+- Modify: `rust/crates/rippler-plugin/src/editor/mod.rs`
+
+- [ ] **Step 1: Write the failing test**
+
+Add these tests to the `tests` module of `rust/crates/rippler-plugin/src/process.rs`:
+
+```rust
+    #[test]
+    fn a_note_from_the_keyboard_makes_a_sound() {
+        let mut plugin = new_plugin();
+
+        // The on-screen keyboard plays a note.
+        plugin
+            .keyboard
+            .push(crate::keyboard::KeyboardEvent::NoteOn { note: 60, velocity: 1.0 });
+
+        let (left, right) = run(&mut plugin, 1024, &[]);
+
+        assert!(peak(&left) > 0.0, "the note did not make a sound");
+        assert!(peak(&right) > 0.0, "the note did not make a sound");
+    }
+
+    #[test]
+    fn the_keyboard_releases_its_note() {
+        let mut plugin = short_release_plugin();
+
+        // The on-screen keyboard plays a note and lets it go.
+        plugin
+            .keyboard
+            .push(crate::keyboard::KeyboardEvent::NoteOn { note: 60, velocity: 1.0 });
+        let (left, _) = run(&mut plugin, 1024, &[]);
+        assert!(peak(&left) > 0.0, "the note did not make a sound");
+
+        plugin
+            .keyboard
+            .push(crate::keyboard::KeyboardEvent::NoteOff { note: 60 });
+        run(&mut plugin, 64, &[]);
+        run(&mut plugin, 4096, &[]);
+        settle(&mut plugin);
+        let (left, _) = run(&mut plugin, 1024, &[]);
+        assert!(
+            peak(&left) < 1e-6,
+            "the voice is still sounding: {}",
+            peak(&left)
+        );
+    }
+```
+
+Add this test to the `tests` module of `rust/crates/rippler-plugin/src/lib.rs`, next to the other tests of the plugin's declarations:
+
+```rust
+    #[test]
+    fn the_plugin_has_no_midi_output_bus() {
+        // The keyboard's notes stay inside the plugin, so the plugin does
+        // not send anything to the host.
+        assert_eq!(<RipplerX as Plugin>::MIDI_OUTPUT, MidiConfig::None);
+    }
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `cd rust && cargo test -p rippler-plugin --release the_keyboard`
+
+Expected: FAIL to compile — `no field 'keyboard' on type 'RipplerX'`.
+
+- [ ] **Step 3: Give the plugin the state**
+
+In `rust/crates/rippler-plugin/src/lib.rs`:
+
+Add the import:
+
+```rust
+use crate::keyboard::KeyboardState;
+```
+
+Add the field to the `RipplerX` struct, after `background`:
+
+```rust
+    /// The work the editor hands to the background thread.
+    background: Background,
+    /// The state the on-screen keyboard and the plugin share.
+    ///
+    /// The editor is the only writer and the audio thread is the only
+    /// reader, so the two do not need a lock.
+    keyboard: Arc<KeyboardState>,
+```
+
+In `RipplerX::default()`, create it and hand it to the editor:
+
+```rust
+        let background = Background::default();
+        let keyboard = Arc::new(KeyboardState::new());
+```
+
+```rust
+        let editor = RipplerEditor::new(EditorState::new(
+            params.clone(),
+            settings.clone(),
+            polyphony.clone(),
+            meter.clone(),
+            user_sample.clone(),
+            background.clone(),
+            keyboard.clone(),
+        ));
+```
+
+And add it to the struct literal:
+
+```rust
+            meter,
+            user_sample,
+            background,
+            keyboard,
+        }
+```
+
+In `rust/crates/rippler-plugin/src/editor/mod.rs`:
+
+Add the import:
+
+```rust
+use crate::keyboard::KeyboardState;
+```
+
+Add the field to `EditorState`:
+
+```rust
+    /// The work the editor hands to the background thread.
+    background: Background,
+    /// The state the on-screen keyboard and the plugin share.
+    keyboard: Arc<KeyboardState>,
+```
+
+Add the parameter to `EditorState::new`:
+
+```rust
+    pub(crate) fn new(
+        params: Arc<RipplerParams>,
+        settings: Arc<Mutex<Settings>>,
+        polyphony: Arc<AtomicUsize>,
+        meter: Arc<AtomicF32>,
+        user_sample: Arc<Mutex<Option<UserSample>>>,
+        background: Background,
+        keyboard: Arc<KeyboardState>,
+    ) -> Self {
+        Self {
+            params,
+            settings,
+            polyphony,
+            velocity_mode: Arc::new(AtomicBool::new(false)),
+            meter,
+            user_sample,
+            background,
+            keyboard,
+            current_program: Arc::new(AtomicI32::new(NO_PROGRAM)),
+            bindings: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+```
+
+Add the accessor, next to the other accessors:
+
+```rust
+    /// The state the on-screen keyboard and the plugin share.
+    pub(crate) fn keyboard(&self) -> &Arc<KeyboardState> {
+        &self.keyboard
+    }
+```
+
+Update the test helper `state()` in the `tests` module of `editor/mod.rs`:
+
+```rust
+    fn state() -> EditorState {
+        let settings = Settings::default();
+        EditorState::new(
+            Arc::new(RipplerParams::default()),
+            Arc::new(Mutex::new(settings)),
+            Arc::new(AtomicUsize::new(DEFAULT_POLYPHONY)),
+            Arc::new(AtomicF32::new(0.0)),
+            Arc::new(Mutex::new(None)),
+            Background::default(),
+            Arc::new(KeyboardState::new()),
+        )
+    }
+```
+
+- [ ] **Step 4: Drain the keyboard's notes into the queue**
+
+In `rust/crates/rippler-plugin/src/process.rs`, in `RipplerX::process_block`, add this after the `apply_parameters` call and before the `let Self { ... } = self;` destructuring:
+
+```rust
+        // The notes the on-screen keyboard played are added to the queue,
+        // the way the JUCE build merges the keyboard's messages into the
+        // host's.
+        self.keyboard.drain_into(&mut self.midi.queue);
+```
+
+The result reads:
+
+```rust
+        // The parameters are applied to the voices, the way the JUCE build's
+        // `onSlider` does. This happens before the MIDI is handled, so a
+        // note that starts in this block already uses the new parameters.
+        self.apply_parameters(&block);
+
+        // The notes the on-screen keyboard played are added to the queue,
+        // the way the JUCE build merges the keyboard's messages into the
+        // host's.
+        self.keyboard.drain_into(&mut self.midi.queue);
+
+        let Self {
+```
+
+- [ ] **Step 5: Run the test to verify it passes**
+
+Run: `cd rust && cargo test -p rippler-plugin --release keyboard`
+
+Expected: PASS — 6 tests (4 from Task 1 and 2 new ones).
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add rust/crates/rippler-plugin/src/lib.rs rust/crates/rippler-plugin/src/process.rs rust/crates/rippler-plugin/src/editor/mod.rs
+git commit -m "feat(plugin): play the notes the on-screen keyboard sends"
+```
+
+---
+
+### Task 3: The keyboard's geometry
+
+The pure functions that work out where the keys are and which note is under a position. They can be tested without a screen.
+
+**Files:**
+- Create: `rust/crates/rippler-plugin/src/editor/keyboard.rs`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `rust/crates/rippler-plugin/src/editor/keyboard.rs`:
+
+```rust
+//! The on-screen MIDI keyboard.
+
+use egui::{Rect, Vec2};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The editor the keyboard is drawn in.
+    ///
+    /// `Rect::from_min_size` is not a `const fn`, so this is a function.
+    fn editor_rect() -> Rect {
+        Rect::from_min_size(Vec2::ZERO, vec2(650.0, 485.0))
+    }
+
+    /// The band the keyboard is drawn in.
+    fn test_band() -> Rect {
+        band(editor_rect())
+    }
+
+    /// The middle of a white key.
+    fn white_centre(note: u8) -> f32 {
+        let band = test_band();
+        white_rect(note, band).center().x
+    }
+
+    /// The middle of a black key.
+    fn black_centre(note: u8) -> f32 {
+        let band = test_band();
+        black_rect(note, band).center().x
+    }
+
+    #[test]
+    fn the_range_is_the_one_of_the_juce_build() {
+        assert_eq!(LOWEST_NOTE, 24);
+        assert_eq!(HIGHEST_NOTE, 100);
+    }
+
+    #[test]
+    fn the_band_is_the_one_of_the_juce_build() {
+        let band = test_band();
+
+        assert_eq!(band.left(), 10.0);
+        assert_eq!(band.right(), 640.0);
+        assert_eq!(band.top(), 425.0);
+        assert_eq!(band.bottom(), 485.0);
+    }
+
+    #[test]
+    fn there_are_forty_five_white_keys() {
+        assert_eq!(WHITE_KEYS, 45);
+    }
+
+    #[test]
+    fn the_sharp_keys_are_the_black_ones() {
+        assert!(is_black(25), "C sharp is a black key");
+        assert!(is_black(27), "D sharp is a black key");
+        assert!(is_black(30), "F sharp is a black key");
+        assert!(is_black(32), "G sharp is a black key");
+        assert!(is_black(34), "A sharp is a black key");
+
+        assert!(!is_black(24), "C is a white key");
+        assert!(!is_black(26), "D is a white key");
+        assert!(!is_black(28), "E is a white key");
+        assert!(!is_black(29), "F is a white key");
+        assert!(!is_black(31), "G is a white key");
+        assert!(!is_black(33), "A is a white key");
+        assert!(!is_black(35), "B is a white key");
+    }
+
+    #[test]
+    fn the_first_white_key_is_the_lowest_note() {
+        assert_eq!(white_note(0), LOWEST_NOTE);
+    }
+
+    #[test]
+    fn the_last_white_key_is_the_highest_note() {
+        assert_eq!(white_note(WHITE_KEYS - 1), HIGHEST_NOTE);
+    }
+
+    #[test]
+    fn a_black_key_sits_on_the_boundary_of_two_white_keys() {
+        // The C sharp sits between the C and the D.
+        assert_eq!(white_centre(24), 17.0);
+        assert_eq!(white_centre(26), 31.0);
+        assert_eq!(black_centre(25), 24.0);
+    }
+
+    #[test]
+    fn the_note_at_a_position_is_the_white_key_that_is_there() {
+        let band = test_band();
+
+        assert_eq!(note_at_x(white_centre(24), band), Some(24));
+        assert_eq!(note_at_x(white_centre(60), band), Some(60));
+        assert_eq!(note_at_x(white_centre(100), band), Some(100));
+    }
+
+    #[test]
+    fn the_note_at_a_position_is_the_black_key_that_is_there() {
+        let band = test_band();
+
+        assert_eq!(note_at_x(black_centre(25), band), Some(25));
+        assert_eq!(note_at_x(black_centre(61), band), Some(61));
+    }
+
+    #[test]
+    fn a_black_key_takes_precedence_over_the_white_key_under_it() {
+        let band = test_band();
+
+        // Just to the left of the middle of the C sharp is still the C.
+        assert_eq!(note_at_x(black_centre(25) - 5.0, band), Some(24));
+        // Just to the right of it is the D.
+        assert_eq!(note_at_x(black_centre(25) + 5.0, band), Some(26));
+    }
+
+    #[test]
+    fn there_is_no_note_outside_the_band() {
+        let band = test_band();
+
+        assert_eq!(note_at_x(band.left() - 1.0, band), None);
+        assert_eq!(note_at_x(band.right(), band), None);
+    }
+}
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `cd rust && cargo test -p rippler-plugin --release editor::keyboard`
+
+Expected: FAIL to compile — `cannot find function 'band' in this scope`.
+
+- [ ] **Step 3: Write the implementation**
+
+Add the implementation above the tests in `rust/crates/rippler-plugin/src/editor/keyboard.rs`:
+
+```rust
+//! The on-screen MIDI keyboard.
+//!
+//! Port of the `juce::MidiKeyboardComponent` of the JUCE editor, which is
+//! bound to the processor's `juce::MidiKeyboardState`. The state is shared
+//! with the plugin, so the notes the keyboard plays never leave the plugin.
+//!
+//! The keyboard is drawn in a band at the bottom of the editor, the way it
+//! is in the JUCE editor, and it plays the notes from 24 to 100.
+
+use egui::{Rect, Vec2};
+
+/// The lowest note the keyboard plays.
+pub(crate) const LOWEST_NOTE: u8 = 24;
+
+/// The highest note the keyboard plays.
+pub(crate) const HIGHEST_NOTE: u8 = 100;
+
+/// The height of the keyboard's band, in points.
+pub(crate) const HEIGHT: f32 = 60.0;
+
+/// The margin on the left and the right of the keyboard's band.
+pub(crate) const MARGIN: f32 = 10.0;
+
+/// The velocity the keyboard plays at.
+pub(crate) const VELOCITY: f32 = 1.0;
+
+/// Whether the note is a black key.
+const fn is_black(note: u8) -> bool {
+    matches!(note % 12, 1 | 3 | 6 | 8 | 10)
+}
+
+/// The number of white keys of the keyboard.
+const WHITE_KEYS: usize = count_white_keys();
+
+/// Counts the white keys of the keyboard.
+const fn count_white_keys() -> usize {
+    let mut count = 0;
+    let mut note = LOWEST_NOTE;
+    while note <= HIGHEST_NOTE {
+        if !is_black(note) {
+            count += 1;
+        }
+        note += 1;
+    }
+    count
+}
+
+/// The band the keyboard is drawn in.
+///
+/// The band is at the bottom of the editor, with a margin on the left and
+/// the right, the way the JUCE editor puts the keyboard there.
+pub(crate) fn band(editor: Rect) -> Rect {
+    Rect::from_min_size(
+        vec2(editor.left() + MARGIN, editor.bottom() - HEIGHT),
+        vec2(editor.width() - 2.0 * MARGIN, HEIGHT),
+    )
+}
+
+/// The width of a white key.
+fn white_width(band: Rect) -> f32 {
+    band.width() / WHITE_KEYS as f32
+}
+
+/// The number of white keys below the note.
+fn white_keys_below(note: u8) -> usize {
+    (LOWEST_NOTE..note).filter(|key| !is_black(*key)).count()
+}
+
+/// The note of the white key at the index.
+fn white_note(index: usize) -> u8 {
+    let mut note = LOWEST_NOTE;
+    for _ in 0..index {
+        note += 1;
+        while is_black(note) {
+            note += 1;
+        }
+    }
+    note
+}
+
+/// The rectangle of a white key.
+fn white_rect(note: u8, band: Rect) -> Rect {
+    let width = white_width(band);
+    Rect::from_min_size(
+        vec2(band.left() + white_keys_below(note) as f32 * width, band.top()),
+        vec2(width, band.height()),
+    )
+}
+
+/// The rectangle of a black key.
+///
+/// The black key sits on the boundary between the two white keys around it.
+fn black_rect(note: u8, band: Rect) -> Rect {
+    let width = white_width(band);
+    let centre = band.left() + white_keys_below(note) as f32 * width;
+    Rect::from_min_size(
+        vec2(centre - width * BLACK_WIDTH / 2.0, band.top()),
+        vec2(width * BLACK_WIDTH, band.height() * BLACK_HEIGHT),
+    )
+}
+
+/// The note at a horizontal position, if there is one.
+///
+/// The black keys are on top of the white ones, so they win where they
+/// overlap.
+fn note_at_x(x: f32, band: Rect) -> Option<u8> {
+    let local = x - band.left();
+    if local < 0.0 || local >= band.width() {
+        return None;
+    }
+
+    let width = white_width(band);
+    for note in LOWEST_NOTE..=HIGHEST_NOTE {
+        if !is_black(note) {
+            continue;
+        }
+        let centre = white_keys_below(note) as f32 * width;
+        if (local - centre).abs() < width * BLACK_WIDTH / 2.0 {
+            return Some(note);
+        }
+    }
+
+    let index = (local / width) as usize;
+    if index >= WHITE_KEYS {
+        return None;
+    }
+    Some(white_note(index))
+}
+```
+
+Add the two constants the black key's rectangle needs, next to the other constants:
+
+```rust
+/// The width of a black key, as a fraction of a white key's width.
+const BLACK_WIDTH: f32 = 0.6;
+
+/// The height of a black key, as a fraction of the band's height.
+const BLACK_HEIGHT: f32 = 0.6;
+```
+
+Declare the module in `rust/crates/rippler-plugin/src/editor/mod.rs`:
+
+```rust
+pub mod knob;
+pub mod keyboard;
+pub mod menus;
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `cd rust && cargo test -p rippler-plugin --release editor::keyboard`
+
+Expected: PASS — 11 tests.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add rust/crates/rippler-plugin/src/editor/keyboard.rs rust/crates/rippler-plugin/src/editor/mod.rs
+git commit -m "feat(editor): work out where the keyboard's keys are"
+```
+
+---
+
+### Task 4: The widget
+
+The keyboard draws itself and turns the pointer into notes.
+
+**Files:**
+- Modify: `rust/crates/rippler-plugin/src/editor/keyboard.rs`
+
+- [ ] **Step 1: Write the failing test**
+
+Add these tests to the `tests` module of `rust/crates/rippler-plugin/src/editor/keyboard.rs`:
+
+```rust
+    /// The notes the keyboard played, as the plugin would see them.
+    fn played(state: &crate::keyboard::KeyboardState) -> Vec<crate::process::MidiMsg> {
+        let mut queue = Vec::new();
+        state.drain_into(&mut queue);
+        queue
+    }
+
+    /// Draws the keyboard once with the given pointer and returns the notes
+    /// it played.
+    fn draw_with(events: Vec<egui::Event>) -> Vec<crate::process::MidiMsg> {
+        let state = Arc::new(crate::keyboard::KeyboardState::new());
+        let mut keyboard = Keyboard::new(state.clone());
+
+        let context = Context::default();
+        context.set_fonts(egui::FontDefinitions::empty());
+        let output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(editor_rect()),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                keyboard.draw(ui, test_band(), &Theme::LIGHT);
+            },
+        );
+        output.drop_without_applying_deltas();
+
+        played(&state)
+    }
+
+    /// Draws the keyboard twice, once with the first set of events and once
+    /// with the second, and returns the notes it played.
+    fn draw_with_two(first: Vec<egui::Event>, second: Vec<egui::Event>) -> Vec<crate::process::MidiMsg> {
+        let state = Arc::new(crate::keyboard::KeyboardState::new());
+        let mut keyboard = Keyboard::new(state.clone());
+
+        let context = Context::default();
+        context.set_fonts(egui::FontDefinitions::empty());
+
+        for events in [first, second] {
+            let output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(editor_rect()),
+                    events,
+                    ..Default::default()
+                },
+                |ui| keyboard.draw(ui, test_band(), &Theme::LIGHT),
+            );
+            output.drop_without_applying_deltas();
+        }
+
+        played(&state)
+    }
+
+    /// The event of the pointer going down on a key.
+    fn press(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]
+    }
+
+    /// The event of the pointer coming up.
+    fn release(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]
+    }
+
+    #[test]
+    fn pressing_a_key_plays_a_note() {
+        let band = test_band();
+        let notes = draw_with(press(band.center()));
+
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, crate::process::MidiMsgType::NoteOn);
+    }
+
+    #[test]
+    fn letting_the_key_go_stops_the_note() {
+        let band = test_band();
+        let pos = band.center();
+
+        // The key is pressed and then released.
+        let notes = draw_with_two(press(pos), release(pos));
+
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].kind, crate::process::MidiMsgType::NoteOn);
+        assert_eq!(notes[1].kind, crate::process::MidiMsgType::NoteOff);
+        assert_eq!(notes[0].note, notes[1].note);
+    }
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `cd rust && cargo test -p rippler-plugin --release editor::keyboard`
+
+Expected: FAIL to compile — `cannot find struct 'Keyboard' in this scope`.
+
+- [ ] **Step 3: Write the widget**
+
+Add the imports to the top of `rust/crates/rippler-plugin/src/editor/keyboard.rs`:
+
+```rust
+use std::sync::Arc;
+
+use egui::{Color32, Context, Rect, Sense, Stroke, Ui, Vec2};
+
+use crate::editor::theme::Theme;
+use crate::keyboard::{KeyboardEvent, KeyboardState};
+```
+
+Add the colours, next to the other constants:
+
+```rust
+/// The colour of a white key.
+const WHITE: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+
+/// The colour of a black key.
+const BLACK: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+
+/// The outline of a white key.
+const WHITE_OUTLINE: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+
+/// The outline of a black key.
+const BLACK_OUTLINE: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+```
+
+Add the widget, below the geometry functions:
+
+```rust
+/// The on-screen keyboard.
+///
+/// The keyboard plays the notes the pointer is on and hands them to the
+/// plugin through the shared state.
+pub(crate) struct Keyboard {
+    /// The state the notes are pushed into.
+    state: Arc<KeyboardState>,
+    /// The notes that are held down.
+    held: Vec<u8>,
+}
+
+impl Keyboard {
+    /// Builds a keyboard.
+    pub(crate) fn new(state: Arc<KeyboardState>) -> Self {
+        Self {
+            state,
+            held: Vec::new(),
+        }
+    }
+
+    /// Draws the keyboard and plays the notes the pointer is on.
+    pub(crate) fn draw(&mut self, ui: &mut Ui, band: Rect, theme: &Theme) {
+        // The keyboard is a widget of its own, so that a click on it does
+        // not reach the host's window.
+        let _ = ui.interact(band, ui.id().with("keyboard"), Sense::click_and_drag());
+
+        // Where the pointer is, and whether a button is down.
+        let (down, position) = ui
+            .ctx
+            .input(|input| (input.pointer.any_down(), input.pointer.hover_pos()));
+        let hovered = position.and_then(|pos| note_at_x(pos.x, band));
+
+        self.play(down, hovered);
+        self.paint(ui, band, theme, hovered);
+    }
+
+    /// Plays the note the pointer is on.
+    ///
+    /// The note follows the pointer: when it moves to another key, the
+    /// note that was playing is released and the new one is played.
+    fn play(&mut self, down: bool, hovered: Option<u8>) {
+        if !down {
+            // The pointer is up, so every note is released.
+            for note in std::mem::take(&mut self.held) {
+                self.state.push(KeyboardEvent::NoteOff { note });
+            }
+            return;
+        }
+
+        let sounding = self.held.first().copied();
+        if sounding == hovered {
+            return;
+        }
+
+        if let Some(note) = sounding {
+            self.release(note);
+        }
+        if let Some(note) = hovered {
+            self.press(note);
+        }
+    }
+
+    /// Starts a note.
+    fn press(&mut self, note: u8) {
+        if self.held.contains(&note) {
+            return;
+        }
+        self.held.push(note);
+        self.state.push(KeyboardEvent::NoteOn {
+            note,
+            velocity: VELOCITY,
+        });
+    }
+
+    /// Stops a note.
+    fn release(&mut self, note: u8) {
+        if !self.held.contains(&note) {
+            return;
+        }
+        self.held.retain(|held| *held != note);
+        self.state.push(KeyboardEvent::NoteOff { note });
+    }
+
+    /// Draws the keys.
+    fn paint(&mut self, ui: &mut Ui, band: Rect, theme: &Theme, hovered: Option<u8>) {
+        let painter = ui.painter();
+
+        // The white keys.
+        for index in 0..WHITE_KEYS {
+            let note = white_note(index);
+            let rect = white_rect(note, band);
+            painter.rect_filled(rect, 0.0, self.colour(note, hovered, theme, WHITE));
+            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, WHITE_OUTLINE));
+        }
+
+        // The black keys, on top of the white ones.
+        for note in LOWEST_NOTE..=HIGHEST_NOTE {
+            if !is_black(note) {
+                continue;
+            }
+            let rect = black_rect(note, band);
+            painter.rect_filled(rect, 0.0, self.colour(note, hovered, theme, BLACK));
+            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, BLACK_OUTLINE));
+        }
+    }
+
+    /// The colour of a key.
+    ///
+    /// A key that is pressed is the active colour, and a key the pointer is
+    /// on is the active colour at half the alpha. The JUCE build overlays
+    /// the same two colours on the keys.
+    fn colour(&self, note: u8, hovered: Option<u8>, theme: &Theme, base: Color32) -> Color32 {
+        if self.held.contains(&note) {
+            return theme.active;
+        }
+        if hovered == Some(note) {
+            return Color32::from_rgba_unmultiplied(
+                theme.active.r(),
+                theme.active.g(),
+                theme.active.b(),
+                128,
+            );
+        }
+        base
+    }
+}
+
+impl Drop for Keyboard {
+    fn drop(&mut self) {
+        // The notes that are held down are released, so that closing the
+        // editor cannot leave a voice sounding.
+        for note in std::mem::take(&mut self.held) {
+            self.state.push(KeyboardEvent::NoteOff { note });
+        }
+    }
+}
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `cd rust && cargo test -p rippler-plugin --release editor::keyboard`
+
+Expected: PASS — 13 tests.
+
+If the `pressing_a_key_plays_a_note` test fails with zero notes, the pointer position is the problem: `RawInput.screen_rect` must be set to the editor's rectangle, which the test does. If the note that is played is not the one under the pointer, check `white_centre` and `black_centre` against the geometry.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add rust/crates/rippler-plugin/src/editor/keyboard.rs
+git commit -m "feat(editor): draw the keyboard and play the notes it is given"
+```
+
+---
+
+### Task 5: The editor's layout
+
+The keyboard goes into a band at the bottom of the editor, and the panels get the area above it.
+
+**Files:**
+- Modify: `rust/crates/rippler-plugin/src/editor/mod.rs`
+
+- [ ] **Step 1: Write the failing test**
+
+Add these to the `tests` module of `rust/crates/rippler-plugin/src/editor/mod.rs`:
+
+```rust
+    /// A GUI context that does nothing.
+    ///
+    /// The editor needs a context to write the parameters to the host, and
+    /// the real one cannot be built outside the plugin's wrapper.
+    struct FakeContext;
+
+    impl nice_plug::prelude::GuiContextInner for FakeContext {
+        fn plugin_api(&self) -> nice_plug::prelude::PluginApi {
+            nice_plug::prelude::PluginApi::Vst3
+        }
+        unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {}
+        unsafe fn raw_set_parameter_normalized(&self, _param: ParamPtr, _normalized: f32) {}
+        unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
+        fn get_state(&self) -> nice_plug::plugin::PluginState {
+            nice_plug::plugin::PluginState {
+                version: String::new(),
+                params: std::collections::BTreeMap::new(),
+                fields: std::collections::BTreeMap::new(),
+            }
+        }
+        fn set_state(&self, _state: nice_plug::plugin::PluginState) {}
+        fn request_restart(&self) {}
+    }
+
+    /// An editor with its state set up, and the context it draws itself in.
+    fn open_editor() -> (RipplerEditor, Context) {
+        let context = Context::default();
+        context.set_fonts(egui::FontDefinitions::empty());
+
+        let state = state();
+        let mut editor = RipplerEditor::new(state);
+
+        let parameters = Parameters::new(editor.state.params());
+        let images = panels::Images::load(&context);
+
+        editor.open = Some(OpenState {
+            _context: context.clone(),
+            gui: nice_plug::context::gui::GuiContext::new(Arc::new(FakeContext)),
+            parameters,
+            images,
+            keyboard: keyboard::Keyboard::new(Arc::new(KeyboardState::new())),
+        });
+
+        (editor, context)
+    }
+
+    #[test]
+    fn the_panels_fit_above_the_keyboard() {
+        let (mut editor, context) = open_editor();
+
+        let rect = Rect::from_min_size(Vec2::ZERO, vec2(650.0, 485.0));
+        let mut used = Rect::ZERO;
+
+        let output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                used = editor.draw(ui);
+            },
+        );
+        output.drop_without_applying_deltas();
+
+        let band = keyboard::band(rect);
+        assert!(
+            used.bottom() <= band.top(),
+            "the panels reach {:?}, but the keyboard starts at {:?}",
+            used.bottom(),
+            band.top()
+        );
+    }
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `cd rust && cargo test -p rippler-plugin --release the_panels_fit_above_the_keyboard`
+
+Expected: FAIL to compile — `no method named 'draw' found for struct 'RipplerEditor'`.
+
+- [ ] **Step 3: Draw the editor with the keyboard in it**
+
+In `rust/crates/rippler-plugin/src/editor/mod.rs`:
+
+Add the import:
+
+```rust
+use egui::{Context, Rect, Ui, Vec2};
+```
+
+Add the `keyboard` field to `OpenState`:
+
+```rust
+/// The state that only exists while the editor window is open.
+struct OpenState {
+    /// The egui context.
+    ///
+    /// It is held so that egui can clean up when the editor is closed.
+    _context: Context,
+    /// The context the plugin hands to the editor.
+    gui: GuiContext,
+    /// The plugin's parameters, by their identifier.
+    parameters: Parameters,
+    /// The images of the editor.
+    images: panels::Images,
+    /// The on-screen keyboard.
+    keyboard: keyboard::Keyboard,
+}
+```
+
+Replace the `NiceEguiApp` implementation with this:
+
+```rust
+impl NiceEguiApp for RipplerEditor {
+    fn build(
+        &mut self,
+        egui_ctx: Context,
+        nice_gui_ctx: GuiContext,
+        _frame: &mut Frame,
+    ) -> Result<(), HandlerError> {
+        // The font of the JUCE build is the one of the plugin, and the
+        // images are decoded once, when the editor opens.
+        set_font(&egui_ctx);
+        let images = panels::Images::load(&egui_ctx);
+        let parameters = Parameters::new(self.state.params());
+
+        self.open = Some(OpenState {
+            _context: egui_ctx,
+            gui: nice_gui_ctx,
+            parameters,
+            images,
+            keyboard: keyboard::Keyboard::new(self.state.keyboard().clone()),
+        });
+        Ok(())
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
+        let _ = self.draw(ui);
+    }
+
+    fn editor_closed(&mut self) {
+        self.open = None;
+    }
+}
+```
+
+And add the `draw` method to the `impl RipplerEditor` block:
+
+```rust
+impl RipplerEditor {
+    /// Builds an editor for a plugin's state.
+    pub fn new(state: EditorState) -> Self {
+        Self { state, open: None }
+    }
+
+    /// Draws the editor and returns the rectangle the panels took.
+    ///
+    /// The keyboard is drawn in a band at the bottom of the editor, and the
+    /// panels are given the area above it, the way the JUCE editor is laid
+    /// out.
+    pub(crate) fn draw(&mut self, ui: &mut Ui) -> Rect {
+        let theme = self.state.theme();
+        ui.painter().rect_filled(ui.max_rect(), 0.0, theme.background);
+
+        // The bindings of the last frame are of no use any more.
+        if let Ok(mut bindings) = self.state.bindings().lock() {
+            bindings.clear();
+        }
+
+        let Some(open) = self.open.as_mut() else {
+            return Rect::ZERO;
+        };
+
+        let setter = open.gui.param_setter();
+        let params = Params::new(self.state.params(), &open.parameters, &setter);
+
+        // A sample that was decoded in the background is handed to the
+        // audio thread here, and the mallet becomes the user's file.
+        if let Some(sample) = self.state.background().take_decoded() {
+            if let Ok(mut slot) = self.state.user_sample().lock() {
+                *slot = Some(sample);
+            }
+            params.set_legacy(
+                "mallet_type",
+                rippler_dsp::mallet::MalletType::UserFile as usize as f64,
+            );
+        }
+
+        let panels = panels::Panels {
+            params: &params,
+            theme,
+            velocity_mode: self.state.velocity_mode().load(Ordering::Relaxed),
+            images: &open.images,
+            meter: self.state.meter().load(Ordering::Relaxed),
+            settings: self.state.settings(),
+            polyphony: self.state.polyphony(),
+            velocity: self.state.velocity_mode(),
+            background: self.state.background(),
+            current_program: self.state.current_program(),
+            bindings: self.state.bindings(),
+        };
+
+        // The keyboard is at the bottom of the editor, and the panels are
+        // above it.
+        let editor = ui.max_rect();
+        let band = keyboard::band(editor);
+        let above = Rect::from_min_max(editor.min, vec2(editor.right(), band.top()));
+
+        let mut used = Rect::ZERO;
+        ui.allocate_ui_with_layout(
+            egui::Layout::top_down(egui::Align::Min),
+            above.size(),
+            |ui| {
+                panels::top_bar(ui, &panels);
+
+                // Every section is a column of its own, the way the sections of the
+                // JUCE editor are.
+                ui.horizontal_top(|ui| {
+                    // The sections are next to each other, the way they are in the
+                    // JUCE editor.
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.vertical(|ui| panels::noise_section(ui, &panels));
+                    ui.vertical(|ui| panels::mallet_section(ui, &panels));
+                    ui.vertical(|ui| {
+                        panels::resonator_section(ui, &panels, &panels::resonator_a());
+                        panels::resonator_section(ui, &panels, &panels::resonator_b());
+                    });
+                    ui.vertical(|ui| panels::coupling_section(ui, &panels));
+                });
+
+                used = ui.min_rect();
+            },
+        );
+
+        open.keyboard.draw(ui, band, &theme);
+
+        used
+    }
+}
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `cd rust && cargo test -p rippler-plugin --release editor`
+
+Expected: PASS. If `the_panels_fit_above_the_keyboard` fails, the panels are taller than the 425 points above the keyboard; report the number the assertion prints and shrink the panels' spacing until they fit.
+
+- [ ] **Step 5: Rewrite the module documentation**
+
+In `rust/crates/rippler-plugin/src/editor/mod.rs`, replace the paragraph about the keyboard:
+
+```
+//! - **The keyboard** of the JUCE editor is not there. nice-plug's wrappers
+//!   do support MIDI output — the plugin would declare
+//!   `MIDI_OUTPUT = MidiConfig::Basic` and the editor would hand the notes
+//!   to the plugin, which would send them to the host from its process
+//!   function — but that is a feature of the plugin rather than a port of
+//!   a widget, and it changes the plugin's bus layout, so it is a decision
+//!   of its own. The host's own keyboard is used until then.
+```
+
+with:
+
+```
+//! - **The keyboard** of the JUCE editor is here, and it works the way the
+//!   JUCE one does: the keyboard's notes stay inside the plugin. The JUCE
+//!   build keeps a `juce::MidiKeyboardState` in the processor and shares it
+//!   with the editor's `juce::MidiKeyboardComponent`, and the processor
+//!   drains it into its own MIDI queue every block. Here the editor pushes
+//!   the notes into a lock-free queue that the plugin's audio thread
+//!   drains, so the keyboard's notes are handled exactly like the host's
+//!   and the host never sees them. The plugin's bus layout is unchanged.
+```
+
+- [ ] **Step 6: Run the whole test suite**
+
+Run: `cd rust && cargo test --workspace --release`
+
+Expected: PASS — every test.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add rust/crates/rippler-plugin/src/editor/mod.rs
+git commit -m "feat(editor): put the keyboard at the bottom of the editor"
+```
+
+---
+
+### Task 6: The whole thing
+
+**Files:** none — this task only checks the work.
+
+- [ ] **Step 1: Run the whole test suite**
+
+Run: `cd rust && cargo test --workspace --release`
+
+Expected: PASS — every test, no failures.
+
+- [ ] **Step 2: Run the formatter and the linter**
+
+Run: `cd rust && cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings`
+
+Expected: no output from clippy. If clippy complains about the `unsafe` blocks, add a short comment explaining why they are sound — the comments are already there.
+
+- [ ] **Step 3: Build the plugin**
+
+Run: `cd rust && cargo build --workspace --release`
+
+Expected: it builds.
+
+- [ ] **Step 4: Run the test suite once more**
+
+Run: `cd rust && cargo test --workspace --release`
+
+Expected: PASS — the formatter did not break anything.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add -u
+git commit -m "style: format the keyboard"
+```
+
+If `git status` shows nothing to commit, skip this step.

@@ -1272,19 +1272,19 @@ impl Keyboard {
     }
 
     /// Draws the keyboard and plays the notes the pointer is on.
-    pub(crate) fn draw(&mut self, ui: &mut Ui, band: Rect, theme: &Theme) {
+    pub(crate) fn draw(&mut self, ui: &mut Ui, area: Rect, theme: &Theme) {
         // The keyboard is a widget of its own, so that a click on it does
         // not reach the host's window.
-        let _ = ui.interact(band, ui.id().with("keyboard"), Sense::click_and_drag());
+        let _ = ui.interact(area, ui.id().with("keyboard"), Sense::click_and_drag());
 
         // Where the pointer is, and whether a button is down.
         let (down, position) = ui
             .ctx
             .input(|input| (input.pointer.any_down(), input.pointer.hover_pos()));
-        let hovered = position.and_then(|pos| note_at_x(pos.x, band));
+        let hovered = position.and_then(|pos| note_at_x(pos.x, area));
 
         self.play(down, hovered);
-        self.paint(ui, band, theme, hovered);
+        self.paint(ui, area, theme, hovered);
     }
 
     /// Plays the note the pointer is on.
@@ -1335,13 +1335,13 @@ impl Keyboard {
     }
 
     /// Draws the keys.
-    fn paint(&mut self, ui: &mut Ui, band: Rect, theme: &Theme, hovered: Option<u8>) {
+    fn paint(&mut self, ui: &mut Ui, area: Rect, theme: &Theme, hovered: Option<u8>) {
         let painter = ui.painter();
 
         // The white keys.
         for index in 0..WHITE_KEYS {
             let note = white_note(index);
-            let rect = white_rect(note, band);
+            let rect = white_rect(note, area);
             painter.rect_filled(rect, 0.0, self.colour(note, hovered, theme, WHITE));
             painter.rect_stroke(rect, 0.0, Stroke::new(1.0, WHITE_OUTLINE));
         }
@@ -1351,7 +1351,7 @@ impl Keyboard {
             if !is_black(note) {
                 continue;
             }
-            let rect = black_rect(note, band);
+            let rect = black_rect(note, area);
             painter.rect_filled(rect, 0.0, self.colour(note, hovered, theme, BLACK));
             painter.rect_stroke(rect, 0.0, Stroke::new(1.0, BLACK_OUTLINE));
         }

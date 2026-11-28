@@ -220,11 +220,6 @@ impl RipplerX {
         // note that starts in this block already uses the new parameters.
         self.apply_parameters(&block);
 
-        // The notes the on-screen keyboard played are added to the queue,
-        // the way the JUCE build merges the keyboard's messages into the
-        // host's.
-        self.keyboard.drain_into(&mut self.midi.queue);
-
         // A note that was dropped would leave its voice sounding, so the
         // voices are cleared. It cannot happen in practice: the queue holds
         // far more notes than a user can play between two blocks.
@@ -249,6 +244,7 @@ impl RipplerX {
             tuning,
             meter,
             repaint_notifier,
+            keyboard,
             ..
         } = self;
 
@@ -267,6 +263,14 @@ impl RipplerX {
 
         // The messages that were handled in an earlier block are dropped.
         midi.queue.retain(|msg| msg.offset >= 0);
+
+        // The notes the on-screen keyboard played are added to the queue,
+        // the way the JUCE build merges the keyboard's messages into the
+        // host's.
+        //
+        // This is done after the queue was pruned, so that the keyboard's
+        // notes are not held back by the messages of the earlier block.
+        keyboard.drain_into(&mut midi.queue);
 
         // The input is read from the same buffer the output is written to, so
         // the input of a sample is read before the output of that sample is
@@ -1033,6 +1037,50 @@ mod tests {
             "the voice is still sounding: {}",
             peak(&left)
         );
+    }
+
+    #[test]
+    fn a_plugin_that_was_never_activated_does_not_allocate() {
+        // The plugin was never activated, so it has no voices and no lookup
+        // tables, and the block is left alone.
+        let mut plugin = RipplerX::default();
+        plugin
+            .keyboard
+            .push(crate::keyboard::KeyboardEvent::NoteOn {
+                note: 60,
+                velocity: 1.0,
+            });
+
+        let (left, right) = run(&mut plugin, 1024, &[]);
+
+        assert_eq!(peak(&left), 0.0);
+        assert_eq!(peak(&right), 0.0);
+
+        // The queue is only reserved when the plugin is activated, so the
+        // audio thread must not have grown it.
+        assert_eq!(plugin.midi.queue.capacity(), 0);
+    }
+
+    #[test]
+    fn a_keyboard_note_is_handled_like_a_host_note() {
+        // A note from the on-screen keyboard.
+        let mut plugin = new_plugin();
+        plugin
+            .keyboard
+            .push(crate::keyboard::KeyboardEvent::NoteOn {
+                note: 60,
+                velocity: 1.0,
+            });
+        run(&mut plugin, 64, &[]);
+
+        // The same note from the host.
+        let mut host = new_plugin();
+        run(&mut host, 64, &[note_on(60, 0.8, 0)]);
+
+        // The two are handled the same way.
+        assert_eq!(plugin.midi.press_count, host.midi.press_count);
+        assert_eq!(plugin.voices[0].note, host.voices[0].note);
+        assert_eq!(plugin.voices[0].is_pressed, host.voices[0].is_pressed);
     }
 
     #[test]

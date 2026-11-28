@@ -235,6 +235,12 @@ impl Plugin for RipplerX {
     /// control changes.
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
 
+    /// The plugin sends nothing to the host.
+    ///
+    /// The on-screen keyboard's notes stay inside the plugin, so there is
+    /// nothing to send. The JUCE build does not send anything either.
+    const MIDI_OUTPUT: MidiConfig = MidiConfig::None;
+
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
     /// The editor is the egui editor of the `editor` module.

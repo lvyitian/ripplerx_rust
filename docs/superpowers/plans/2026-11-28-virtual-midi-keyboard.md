@@ -1857,6 +1857,100 @@ git commit -m "feat(editor): put the keyboard at the bottom of the editor"
 
 ---
 
+### Task 7: The keyboard's fidelity to the JUCE build
+
+The final review compared the port with the JUCE build and found that the black keys are the wrong size and in the wrong place, that the hit test plays the black note where the JUCE build plays the white one, and that the octave labels are missing.
+
+**Files:**
+- Modify: `rust/crates/rippler-plugin/src/editor/keyboard.rs`
+
+The JUCE build puts the black keys where a real piano puts them — in the groups of two and of three — and not centred on the boundary between the two white keys around them. `juce_KeyboardComponentBase::getKeyPosition` has the table of offsets, and `juce_KeyboardComponentBase::remappedXYToNote` only looks for a black key while the pointer is in the top of the keyboard (`if (pos.getY() < blackNoteLength)`), so the lower part of a black key's range plays the white key under it.
+
+The JUCE build also writes the note's name on every C key (`juce_MidiKeyboardComponent::getWhiteNoteText`), at the bottom of the key, in black, at a font height of twelve points. With `setOctaveForMiddleC (3)` the labels are "C0" to "C6".
+
+The details are in the task's dispatch.
+
+- [ ] **Step 1: Write the failing tests**
+
+Add tests for the black keys' size and place, for the lower part of a black key playing the white note, and for the C keys' labels.
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `cd rust && cargo test -p rippler-plugin --release editor::keyboard`
+
+Expected: FAIL to compile.
+
+- [ ] **Step 3: Put the black keys where the JUCE build puts them**
+
+`BLACK_WIDTH` and `BLACK_HEIGHT` become 0.7. A table of where each note sits within its octave replaces the centred black keys, `key_rect` replaces `white_rect` and `black_rect`, and `note_at` replaces `note_at_x` — it takes a position rather than an x coordinate, and only looks for a black key while the pointer is in the top of the band.
+
+- [ ] **Step 4: Label the C keys**
+
+`octave_label` gives the label of a key and `label` draws it at the bottom of the key, between the overlay and the outline, the way the JUCE build draws it.
+
+- [ ] **Step 5: Update the widget and the tests that used the old functions**
+
+`Keyboard::draw` works with a position rather than an x coordinate, and the tests that used `note_at_x`, `white_rect` and `black_rect` are updated.
+
+- [ ] **Step 6: Run the tests, the formatter and the linter**
+
+Run: `cd rust && cargo test -p rippler-plugin --release editor::keyboard && cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings`
+
+Expected: PASS, and clippy reports nothing.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add rust/crates/rippler-plugin/src/editor/keyboard.rs
+git commit -m "fix(editor): put the black keys and the labels where the JUCE build has them"
+```
+
+---
+
+### Task 8: The final review's remaining findings
+
+**Files:**
+- Modify: `rust/crates/rippler-plugin/src/keyboard.rs`
+- Modify: `rust/crates/rippler-plugin/src/editor/mod.rs`
+- Modify: `rust/crates/rippler-plugin/src/editor/keyboard.rs`
+- Modify: `rust/crates/rippler-plugin/src/process.rs`
+- Modify: `docs/superpowers/specs/2026-11-28-virtual-midi-keyboard-design.md`
+
+The JUCE build forgets the keyboard's events after half a second (`juce_MidiKeyboardState::noteOn` clears the events older than `timeNow - 500`). Without that, the notes played while the host was not processing are all played at once when the host starts again. The events therefore carry the time they were played at, and the plugin throws away the ones that have gone stale.
+
+The layout test measures the editor with no fonts, but the editor loads the plugin's own font, so it measures it with the same font.
+
+The design document has three claims that are not true and two that over-promise; they are corrected.
+
+The details are in the task's dispatch.
+
+- [ ] **Step 1: Forget the keyboard's events that have gone stale**
+
+The events carry the milliseconds since the state was made, the state keeps the moment it was made, and `drain_into` throws away the events that are older than half a second.
+
+- [ ] **Step 2: Measure the editor's layout with the font the editor uses**
+
+- [ ] **Step 3: Note why there is only ever one writer**
+
+- [ ] **Step 4: Make the two tests compare the same thing**
+
+- [ ] **Step 5: Correct the design document**
+
+- [ ] **Step 6: Run the tests, the formatter and the linter**
+
+Run: `cd rust && cargo test --workspace --release && cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings`
+
+Expected: PASS, and clippy reports nothing.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add rust/crates/rippler-plugin/src/keyboard.rs rust/crates/rippler-plugin/src/editor/mod.rs rust/crates/rippler-plugin/src/editor/keyboard.rs rust/crates/rippler-plugin/src/process.rs docs/superpowers/specs/2026-11-28-virtual-midi-keyboard-design.md
+git commit -m "fix(plugin): forget the keyboard's stale events after review"
+```
+
+---
+
 ### Task 6: The whole thing
 
 **Files:** none — this task only checks the work.

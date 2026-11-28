@@ -1643,7 +1643,7 @@ In `rust/crates/rippler-plugin/src/editor/mod.rs`:
 Add the import:
 
 ```rust
-use egui::{Context, Pos2, Rect, Ui, Vec2};
+use egui::{Context, Pos2, Rect, Ui};
 ```
 
 Add the `keyboard` field to `OpenState`:
@@ -1766,8 +1766,8 @@ impl RipplerEditor {
 
         let mut used = Rect::ZERO;
         ui.allocate_ui_with_layout(
-            egui::Layout::top_down(egui::Align::Min),
             above.size(),
+            egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 panels::top_bar(ui, &panels);
 

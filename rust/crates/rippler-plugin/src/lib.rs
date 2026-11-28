@@ -344,6 +344,16 @@ impl RipplerX {
         self.comb.init(self.srate);
         self.limiter = Limiter::new(self.srate);
 
+        // The parameters that have been applied to the voices are forgotten,
+        // so that they are applied to the new voices again.
+        //
+        // The JUCE build does the same in `prepareToPlay`, where it calls
+        // `resetLastModels()` and then `onSlider()`. Without this the new
+        // voices are never set up, and the plugin is silent: a host that
+        // activates the plugin a second time, which it does when it renders
+        // offline, would produce no sound at all.
+        self.params_state = ParamState::default();
+
         // The bundled samples are decoded here, so that a change of the
         // mallet type does not decode anything on the audio thread.
         self.internal_samples = prepare_internal_samples();

@@ -918,4 +918,44 @@ mod tests {
         let (left, _) = run(&mut plugin, 1024, &[]);
         assert!(peak(&left) < 1e-6, "the voice is still sounding");
     }
+
+    #[test]
+    fn a_plugin_that_is_activated_again_still_makes_a_sound() {
+        let mut plugin = new_plugin();
+
+        // The first block applies the parameters to the voices.
+        let (left, _) = run(&mut plugin, 1024, &[note_on(60, 0.8, 0)]);
+        assert!(peak(&left) > 0.0, "the note did not make a sound");
+
+        // The host activates the plugin again, which allocates new voices.
+        plugin.prepare(crate::test_helpers::SRATE);
+
+        // The voices are new, so they have to be set up again, even though
+        // the parameters did not change.
+        let (left, _) = run(&mut plugin, 1024, &[note_on(60, 0.8, 0)]);
+        assert!(
+            peak(&left) > 0.0,
+            "the note did not make a sound after the plugin was activated again"
+        );
+    }
+
+    #[test]
+    fn a_plugin_that_is_deactivated_and_activated_again_still_makes_a_sound() {
+        let mut plugin = new_plugin();
+
+        // The first block applies the parameters to the voices.
+        let (left, _) = run(&mut plugin, 1024, &[note_on(60, 0.8, 0)]);
+        assert!(peak(&left) > 0.0, "the note did not make a sound");
+
+        // The host deactivates the plugin, which frees the voices, and then
+        // activates it again, which allocates new ones.
+        plugin.deactivate();
+        plugin.prepare(crate::test_helpers::SRATE);
+
+        let (left, _) = run(&mut plugin, 1024, &[note_on(60, 0.8, 0)]);
+        assert!(
+            peak(&left) > 0.0,
+            "the note did not make a sound after the plugin was activated again"
+        );
+    }
 }

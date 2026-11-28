@@ -8,6 +8,7 @@ pub mod background;
 pub mod block_params;
 pub mod editor;
 pub mod identity;
+pub mod keyboard;
 pub mod params;
 pub mod process;
 pub mod tuning;

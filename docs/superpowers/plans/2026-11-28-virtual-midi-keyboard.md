@@ -1801,7 +1801,19 @@ impl RipplerEditor {
 
 Run: `cd rust && cargo test -p rippler-plugin --release editor`
 
-Expected: PASS. If `the_panels_fit_above_the_keyboard` fails, the panels are taller than the 425 points above the keyboard; report the number the assertion prints and shrink the panels' spacing until they fit.
+Expected: PASS. **If `the_panels_fit_above_the_keyboard` fails, the panels are taller than the 425 points above the keyboard.** In that case, report the number the assertion prints, and shrink the panels until they fit — do not move the keyboard or change the editor's size. The panels are in `rust/crates/rippler-plugin/src/editor/panels.rs`.
+
+The panel that has to shrink is the resonator's on/off button: it is drawn at the PNG's natural size (31 × 35), which makes each resonator section taller than the JUCE one. The JUCE editor gives the button 16 × 17 (`src/PluginEditor.cpp`: `aOn.setBounds(col+50+5, row+5, 16, 17)`), so the button should be constrained to that:
+
+```rust
+        // The button is as big as the JUCE build's button, so that the
+        // section does not grow taller than the JUCE editor's section.
+        let response = ui.add(
+            Image::new(texture)
+                .max_size(vec2(16.0, 17.0))
+                .sense(Sense::click()),
+        );
+```
 
 - [ ] **Step 5: Rewrite the module documentation**
 

@@ -38,7 +38,7 @@ never sees the keyboard's notes.
 | Placement | A 60-point band across the bottom of the editor | The JUCE editor's layout. The editor is 650 × 485 and the keyboard occupies the bottom band, inset 10 points on the left and the right. |
 | Visibility | Always visible | The JUCE build always shows it. A toggle would be a new setting and a deviation from the reference layout. |
 | Note range | 24 – 100 (C0 – E6) | `keyboardComponent.setAvailableRange (24, 100)`. |
-| Velocity | Always full (127) | `juce::MidiKeyboardState::noteOn (note, 1.0f)`. The JUCE editor's velocity mode applies to knob drags, not to the keyboard. |
+| Velocity | Always full (1.0, the crate's normalised velocity) | `juce::MidiKeyboardState::noteOn (note, 1.0f)`. The JUCE editor's velocity mode applies to knob drags, not to the keyboard. The JUCE build's velocity runs from 0 to 127, but this crate normalises it to 0 to 1, the way the host's notes are. |
 | Key labels | None | The JUCE build sets no key label map, so JUCE draws none. |
 | Computer-key mappings | None | The JUCE build calls `clearKeyMappings()` in release builds. |
 | Key colours | JUCE's fixed white and black, in both themes | The JUCE build does not override the key colours, so the keyboard looks the same in the light and in the dark theme. Only the pressed and hovered overlays use the theme's active colour. |
@@ -68,7 +68,10 @@ pub(crate) struct KeyboardState { /* ... */ }
 
 - **Capacity 64.** A user cannot play more than a handful of notes between two
   blocks. If the ring is full the event is dropped, and the number of dropped
-  events is counted so that a test can observe it.
+  events is counted. The plugin asks for the count at the start of every
+  block and **clears its voices** when events were dropped, because a dropped
+  note-off would leave its voice sounding. This is the same remedy the JUCE
+  build uses for "all notes off".
 - **The producer is the editor thread, the consumer is the audio thread.** The
   ring is a plain array behind an `UnsafeCell`, with a `written` and a `read`
   counter, both `AtomicUsize`. The producer publishes with a `Release` store and

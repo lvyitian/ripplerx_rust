@@ -65,17 +65,25 @@ mod tests {
     #[test]
     fn the_events_come_out_in_the_order_they_went_in() {
         let state = KeyboardState::new();
+        // The notes are interleaved, so that a queue that grouped them by
+        // note would not pass.
         state.push(KeyboardEvent::NoteOn { note: 60, velocity: 1.0 });
+        state.push(KeyboardEvent::NoteOn { note: 64, velocity: 1.0 });
         state.push(KeyboardEvent::NoteOff { note: 60 });
+        state.push(KeyboardEvent::NoteOff { note: 64 });
 
         let notes = played(&state);
 
-        assert_eq!(notes.len(), 2);
+        assert_eq!(notes.len(), 4);
         assert_eq!(notes[0].kind, MidiMsgType::NoteOn);
         assert_eq!(notes[0].note, 60);
         assert_eq!(notes[0].vel, 1.0);
-        assert_eq!(notes[1].kind, MidiMsgType::NoteOff);
-        assert_eq!(notes[1].note, 60);
+        assert_eq!(notes[1].kind, MidiMsgType::NoteOn);
+        assert_eq!(notes[1].note, 64);
+        assert_eq!(notes[2].kind, MidiMsgType::NoteOff);
+        assert_eq!(notes[2].note, 60);
+        assert_eq!(notes[3].kind, MidiMsgType::NoteOff);
+        assert_eq!(notes[3].note, 64);
     }
 
     #[test]
@@ -95,8 +103,76 @@ mod tests {
         }
         state.push(KeyboardEvent::NoteOn { note: 127, velocity: 1.0 });
 
-        assert_eq!(state.dropped(), 1);
+        assert_eq!(state.take_dropped(), 1);
         assert_eq!(played(&state).len(), CAPACITY);
+
+        // The count is only reported once.
+        assert_eq!(state.take_dropped(), 0);
+    }
+
+    #[test]
+    fn the_ring_wraps_around() {
+        let state = KeyboardState::new();
+
+        // The ring is filled and drained, and then filled again, so that
+        // the second batch lands in the slots the first batch used.
+        for note in 0..CAPACITY as u8 {
+            state.push(KeyboardEvent::NoteOn { note, velocity: 1.0 });
+        }
+        assert_eq!(played(&state).len(), CAPACITY);
+
+        for note in 0..CAPACITY as u8 {
+            state.push(KeyboardEvent::NoteOn { note, velocity: 1.0 });
+        }
+        let notes = played(&state);
+
+        assert_eq!(notes.len(), CAPACITY);
+        for (index, note) in notes.iter().enumerate() {
+            assert_eq!(
+                note.note, index as i32,
+                "the events came out in the wrong order"
+            );
+        }
+    }
+
+    #[test]
+    fn the_events_wait_for_the_next_block_when_the_queue_is_full() {
+        let state = KeyboardState::new();
+        state.push(KeyboardEvent::NoteOn { note: 60, velocity: 1.0 });
+
+        // The plugin's queue is full, so the event has to wait.
+        let mut queue = vec![
+            MidiMsg {
+                offset: 0,
+                kind: MidiMsgType::NoteOn,
+                note: 0,
+                vel: 0.0,
+            };
+            MIDI_QUEUE_CAPACITY
+        ];
+        state.drain_into(&mut queue);
+        assert_eq!(
+            queue.len(),
+            MIDI_QUEUE_CAPACITY,
+            "the event was added to a full queue"
+        );
+
+        // The next block has room, so the event is played.
+        let mut queue = Vec::new();
+        state.drain_into(&mut queue);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].note, 60);
+    }
+
+    #[test]
+    fn a_note_on_without_a_velocity_releases_the_note() {
+        let state = KeyboardState::new();
+        state.push(KeyboardEvent::NoteOn { note: 60, velocity: 0.0 });
+
+        let notes = played(&state);
+
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, MidiMsgType::NoteOff);
     }
 
     #[test]
@@ -140,7 +216,10 @@ use crate::process::{MIDI_QUEUE_CAPACITY, MidiMsg, MidiMsgType};
 /// this is generous.
 const CAPACITY: usize = 64;
 
-/// An event that is not a note.
+/// The event the ring is filled with before it is used.
+///
+/// The counters say how much of the ring holds an event, so this value is
+/// never read: it is only there to fill the ring.
 const EMPTY: KeyboardEvent = KeyboardEvent::NoteOff { note: 0 };
 
 /// A note the on-screen keyboard played.
@@ -150,7 +229,11 @@ pub(crate) enum KeyboardEvent {
     NoteOn {
         /// The note that was pressed.
         note: u8,
-        /// How hard the key was pressed.
+        /// How hard the key was pressed, from zero to one.
+        ///
+        /// The velocity is normalised, the way the host's is. The JUCE
+        /// build's velocity runs from zero to 127, but the notes this
+        /// crate handles run from zero to one.
         velocity: f32,
     },
     /// A key was released.
@@ -158,15 +241,6 @@ pub(crate) enum KeyboardEvent {
         /// The note that was released.
         note: u8,
     },
-}
-
-impl KeyboardEvent {
-    /// The note the event is about.
-    pub(crate) fn note(&self) -> u8 {
-        match self {
-            KeyboardEvent::NoteOn { note, .. } | KeyboardEvent::NoteOff { note } => *note,
-        }
-    }
 }
 
 /// The state the on-screen keyboard and the plugin share.
@@ -188,7 +262,17 @@ pub(crate) struct KeyboardState {
 // them, and the two never touch the same slot at the same time. The reader
 // only reads a slot that the writer has published, and the writer only
 // writes a slot that the reader has released.
+//
+// There must be exactly one writer: the editor of the one plugin instance
+// the state belongs to. A second editor window would write the same slots
+// from a second thread, which is a data race.
 unsafe impl Sync for KeyboardState {}
+
+impl Default for KeyboardState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl KeyboardState {
     /// An empty state.
@@ -207,6 +291,7 @@ impl KeyboardState {
     pub(crate) fn push(&self, event: KeyboardEvent) {
         let written = self.written.load(Ordering::Relaxed);
         let read = self.read.load(Ordering::Acquire);
+        debug_assert!(written >= read, "the queue's counters went backwards");
 
         if written - read >= CAPACITY {
             // The queue is full, so the event is dropped. It cannot
@@ -245,15 +330,23 @@ impl KeyboardState {
             // the event the editor wrote.
             let event = unsafe { (*self.events.get())[index] };
 
-            let (kind, velocity) = match event {
-                KeyboardEvent::NoteOn { velocity, .. } => (MidiMsgType::NoteOn, velocity),
-                KeyboardEvent::NoteOff { .. } => (MidiMsgType::NoteOff, 0.0),
+            // A note on without a velocity is a note off, the way JUCE
+            // reads it: the note is released rather than pressed.
+            let (kind, note, velocity) = match event {
+                KeyboardEvent::NoteOn { note, velocity } => {
+                    if velocity <= 0.0 {
+                        (MidiMsgType::NoteOff, note, 0.0)
+                    } else {
+                        (MidiMsgType::NoteOn, note, velocity)
+                    }
+                }
+                KeyboardEvent::NoteOff { note } => (MidiMsgType::NoteOff, note, 0.0),
             };
 
             queue.push(MidiMsg {
                 offset: 0,
                 kind,
-                note: event.note() as i32,
+                note: note as i32,
                 vel: velocity as f64,
             });
 
@@ -262,9 +355,13 @@ impl KeyboardState {
         }
     }
 
-    /// The number of events that were dropped because the queue was full.
-    pub(crate) fn dropped(&self) -> usize {
-        self.dropped.load(Ordering::Relaxed)
+    /// The number of events that were dropped since the last time this was
+    /// asked, and forgets them.
+    ///
+    /// The plugin uses this to clear its voices when a note was dropped: a
+    /// dropped note-off would leave its voice sounding.
+    pub(crate) fn take_dropped(&self) -> usize {
+        self.dropped.swap(0, Ordering::Relaxed)
     }
 }
 ```
@@ -499,6 +596,13 @@ In `rust/crates/rippler-plugin/src/process.rs`, in `RipplerX::process_block`, ad
         // the way the JUCE build merges the keyboard's messages into the
         // host's.
         self.keyboard.drain_into(&mut self.midi.queue);
+
+        // A note that was dropped would leave its voice sounding, so the
+        // voices are cleared. It cannot happen in practice: the queue holds
+        // far more notes than a user can play between two blocks.
+        if self.keyboard.take_dropped() > 0 {
+            self.clear_voices();
+        }
 ```
 
 The result reads:
@@ -514,7 +618,56 @@ The result reads:
         // host's.
         self.keyboard.drain_into(&mut self.midi.queue);
 
+        // A note that was dropped would leave its voice sounding, so the
+        // voices are cleared. It cannot happen in practice: the queue holds
+        // far more notes than a user can play between two blocks.
+        if self.keyboard.take_dropped() > 0 {
+            self.clear_voices();
+        }
+
         let Self {
+```
+
+Add a test to the `tests` module of `rust/crates/rippler-plugin/src/process.rs`:
+
+```rust
+    #[test]
+    fn a_dropped_note_clears_the_voices() {
+        let mut plugin = new_plugin();
+
+        // The on-screen keyboard plays a note.
+        plugin
+            .keyboard
+            .push(crate::keyboard::KeyboardEvent::NoteOn { note: 60, velocity: 1.0 });
+        let (left, _) = run(&mut plugin, 1024, &[]);
+        assert!(peak(&left) > 0.0, "the note did not make a sound");
+
+        // The queue overflows, so a note is dropped. The voice of the note
+        // that was dropped would keep sounding, so the voices are cleared.
+        for note in 0..crate::keyboard::CAPACITY as u8 {
+            plugin
+                .keyboard
+                .push(crate::keyboard::KeyboardEvent::NoteOn { note, velocity: 1.0 });
+        }
+        run(&mut plugin, 1024, &[]);
+        settle(&mut plugin);
+        let (left, _) = run(&mut plugin, 1024, &[]);
+        assert!(
+            peak(&left) < 1e-6,
+            "the voice is still sounding: {}",
+            peak(&left)
+        );
+    }
+```
+
+`CAPACITY` is private to the `keyboard` module, so it has to be `pub(crate)` for the test to reach it. Make that change in `rust/crates/rippler-plugin/src/keyboard.rs`:
+
+```rust
+/// The number of events the queue holds.
+///
+/// A user cannot play more than a handful of notes between two blocks, so
+/// this is generous.
+pub(crate) const CAPACITY: usize = 64;
 ```
 
 - [ ] **Step 5: Run the test to verify it passes**

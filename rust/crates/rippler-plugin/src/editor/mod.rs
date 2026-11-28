@@ -37,6 +37,7 @@
 //!   folder, embedded in the plugin and converted to patches when they are
 //!   loaded, so that there is only one copy of every preset.
 
+pub mod keyboard;
 pub mod knob;
 pub mod menus;
 pub mod meter;

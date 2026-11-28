@@ -7,7 +7,12 @@
 //! The keyboard is drawn in a band at the bottom of the editor, the way it
 //! is in the JUCE editor, and it plays the notes from 24 to 100.
 
-use egui::{Pos2, Rect, vec2};
+use std::sync::Arc;
+
+use egui::{Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
+
+use crate::editor::theme::Theme;
+use crate::keyboard::{KeyboardEvent, KeyboardState};
 
 /// The lowest note the keyboard plays.
 pub(crate) const LOWEST_NOTE: u8 = 24;
@@ -23,6 +28,18 @@ pub(crate) const MARGIN: f32 = 10.0;
 
 /// The velocity the keyboard plays at.
 pub(crate) const VELOCITY: f32 = 1.0;
+
+/// The colour of a white key.
+const WHITE: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+
+/// The colour of a black key.
+const BLACK: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+
+/// The outline of a white key.
+const WHITE_OUTLINE: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+
+/// The outline of a black key.
+const BLACK_OUTLINE: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 
 /// The width of a black key, as a fraction of a white key's width.
 const BLACK_WIDTH: f32 = 0.6;
@@ -142,9 +159,161 @@ fn note_at_x(x: f32, area: Rect) -> Option<u8> {
     Some(white_note(index))
 }
 
+/// The on-screen keyboard.
+///
+/// The keyboard plays the notes the pointer is on and hands them to the
+/// plugin through the shared state.
+pub(crate) struct Keyboard {
+    /// The state the notes are pushed into.
+    state: Arc<KeyboardState>,
+    /// The notes that are held down.
+    held: Vec<u8>,
+}
+
+impl Keyboard {
+    /// Builds a keyboard.
+    pub(crate) fn new(state: Arc<KeyboardState>) -> Self {
+        Self {
+            state,
+            held: Vec::new(),
+        }
+    }
+
+    /// Draws the keyboard and plays the notes the pointer is on.
+    pub(crate) fn draw(&mut self, ui: &mut Ui, area: Rect, theme: &Theme) {
+        // The keyboard is a widget of its own, so that a click on it does
+        // not reach the host's window.
+        let _ = ui.interact(
+            area,
+            ui.scope_id().with("keyboard"),
+            Sense::click_and_drag(),
+        );
+
+        // Where the pointer is, and whether a button is down.
+        let (down, position) = ui
+            .ctx()
+            .input(|input| (input.pointer.any_down(), input.pointer.hover_pos()));
+        let hovered = position.and_then(|pos| note_at_x(pos.x, area));
+
+        self.play(down, hovered);
+        self.paint(ui, area, theme, hovered);
+    }
+
+    /// Plays the note the pointer is on.
+    ///
+    /// The note follows the pointer: when it moves to another key, the
+    /// note that was playing is released and the new one is played.
+    fn play(&mut self, down: bool, hovered: Option<u8>) {
+        if !down {
+            // The pointer is up, so every note is released.
+            for note in std::mem::take(&mut self.held) {
+                self.state.push(KeyboardEvent::NoteOff { note });
+            }
+            return;
+        }
+
+        let sounding = self.held.first().copied();
+        if sounding == hovered {
+            return;
+        }
+
+        if let Some(note) = sounding {
+            self.release(note);
+        }
+        if let Some(note) = hovered {
+            self.press(note);
+        }
+    }
+
+    /// Starts a note.
+    fn press(&mut self, note: u8) {
+        if self.held.contains(&note) {
+            return;
+        }
+        self.held.push(note);
+        self.state.push(KeyboardEvent::NoteOn {
+            note,
+            velocity: VELOCITY,
+        });
+    }
+
+    /// Stops a note.
+    fn release(&mut self, note: u8) {
+        if !self.held.contains(&note) {
+            return;
+        }
+        self.held.retain(|held| *held != note);
+        self.state.push(KeyboardEvent::NoteOff { note });
+    }
+
+    /// Draws the keys.
+    fn paint(&mut self, ui: &mut Ui, area: Rect, theme: &Theme, hovered: Option<u8>) {
+        let painter = ui.painter();
+
+        // The white keys.
+        for index in 0..WHITE_KEYS {
+            let note = white_note(index);
+            let rect = white_rect(note, area);
+            painter.rect_filled(rect, 0.0, self.colour(note, hovered, theme, WHITE));
+            painter.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0, WHITE_OUTLINE),
+                StrokeKind::Inside,
+            );
+        }
+
+        // The black keys, on top of the white ones.
+        for note in LOWEST_NOTE..=HIGHEST_NOTE {
+            if !is_black(note) {
+                continue;
+            }
+            let rect = black_rect(note, area);
+            painter.rect_filled(rect, 0.0, self.colour(note, hovered, theme, BLACK));
+            painter.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0, BLACK_OUTLINE),
+                StrokeKind::Inside,
+            );
+        }
+    }
+
+    /// The colour of a key.
+    ///
+    /// A key that is pressed is the active colour, and a key the pointer is
+    /// on is the active colour at half the alpha. The JUCE build overlays
+    /// the same two colours on the keys.
+    fn colour(&self, note: u8, hovered: Option<u8>, theme: &Theme, base: Color32) -> Color32 {
+        if self.held.contains(&note) {
+            return theme.active;
+        }
+        if hovered == Some(note) {
+            return Color32::from_rgba_unmultiplied(
+                theme.active.r(),
+                theme.active.g(),
+                theme.active.b(),
+                128,
+            );
+        }
+        base
+    }
+}
+
+impl Drop for Keyboard {
+    fn drop(&mut self) {
+        // The notes that are held down are released, so that closing the
+        // editor cannot leave a voice sounding.
+        for note in std::mem::take(&mut self.held) {
+            self.state.push(KeyboardEvent::NoteOff { note });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Context;
 
     /// The editor the keyboard is drawn in.
     ///
@@ -267,6 +436,106 @@ mod tests {
 
         assert_eq!(note_at_x(band.left() - 1.0, band), None);
         assert_eq!(note_at_x(band.right(), band), None);
+    }
+
+    /// The notes the keyboard played, as the plugin would see them.
+    fn played(state: &crate::keyboard::KeyboardState) -> Vec<crate::process::MidiMsg> {
+        let mut queue = Vec::new();
+        state.drain_into(&mut queue);
+        queue
+    }
+
+    /// Draws the keyboard once with the given pointer and returns the notes
+    /// it played.
+    fn draw_with(events: Vec<egui::Event>) -> Vec<crate::process::MidiMsg> {
+        let state = Arc::new(crate::keyboard::KeyboardState::new());
+        let mut keyboard = Keyboard::new(state.clone());
+
+        let context = Context::default();
+        context.set_fonts(egui::FontDefinitions::empty());
+        let output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(editor_rect()),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                keyboard.draw(ui, test_band(), &Theme::LIGHT);
+            },
+        );
+        output.drop_without_applying_deltas();
+
+        played(&state)
+    }
+
+    /// Draws the keyboard twice, once with the first set of events and once
+    /// with the second, and returns the notes it played.
+    fn draw_with_two(
+        first: Vec<egui::Event>,
+        second: Vec<egui::Event>,
+    ) -> Vec<crate::process::MidiMsg> {
+        let state = Arc::new(crate::keyboard::KeyboardState::new());
+        let mut keyboard = Keyboard::new(state.clone());
+
+        let context = Context::default();
+        context.set_fonts(egui::FontDefinitions::empty());
+
+        for events in [first, second] {
+            let output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(editor_rect()),
+                    events,
+                    ..Default::default()
+                },
+                |ui| keyboard.draw(ui, test_band(), &Theme::LIGHT),
+            );
+            output.drop_without_applying_deltas();
+        }
+
+        played(&state)
+    }
+
+    /// The event of the pointer going down on a key.
+    fn press(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]
+    }
+
+    /// The event of the pointer coming up.
+    fn release(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]
+    }
+
+    #[test]
+    fn pressing_a_key_plays_a_note() {
+        let band = test_band();
+        let notes = draw_with(press(band.center()));
+
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, crate::process::MidiMsgType::NoteOn);
+    }
+
+    #[test]
+    fn letting_the_key_go_stops_the_note() {
+        let band = test_band();
+        let pos = band.center();
+
+        // The key is pressed and then released.
+        let notes = draw_with_two(press(pos), release(pos));
+
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].kind, crate::process::MidiMsgType::NoteOn);
+        assert_eq!(notes[1].kind, crate::process::MidiMsgType::NoteOff);
+        assert_eq!(notes[0].note, notes[1].note);
     }
 
     #[test]

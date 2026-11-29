@@ -214,7 +214,7 @@ impl Plugin for RipplerX {
     /// This has to be a literal: the bundler reads it out of the source when
     /// it writes the module information file for the VST3 bundle. The test
     /// below checks it against the crate's version, so the two cannot drift.
-    const VERSION: &'static str = "1.6.0";
+    const VERSION: &'static str = "1.6.1";
 
     /// The plugin has a stereo input and a stereo output.
     ///

@@ -1949,7 +1949,7 @@ dependencies = [
 
 [[package]]
 name = "rippler-dsp"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "nice-plug-core",
  "symphonia",
@@ -1957,7 +1957,7 @@ dependencies = [
 
 [[package]]
 name = "rippler-params"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "nice-plug",
  "nice-plug-core",
@@ -1969,7 +1969,7 @@ dependencies = [
 
 [[package]]
 name = "rippler-plugin"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "egui",
  "image",
@@ -3109,7 +3109,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "cargo_metadata",
